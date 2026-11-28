@@ -29,11 +29,20 @@
 #    Intel: intel_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset
 #    AMD:   amd_iommu=on   iommu=pt initcall_blacklists=sysfb_init nomodeset
 
-# 3) 查设备实际 ID(以实测为准,别抄示例;方括号内即 vendor:device)
-lspci -nn | grep -iE 'VGA|Audio'
-#    并非所有显卡都带音频功能:有音频时把 GPU 与音频 ID 都填;无音频只填 GPU ID
+# 3) 查 PCI 地址与 ID(以实测为准,别抄示例)
+lspci -nnk | grep -iE 'VGA|Audio'
+#    - PCI 地址:行首(如 03:00.0 / 03:00.1),给 --gpu / hostpci 用
+#    - GPU ID / 音频 ID:行尾的 [vendor:device](如 [1002:73ef] / [1002:ab28]),给 vfio-pci ids= 用
+#    - 不要取中间的 [0300]/[0403]:那是设备类码,不是 ID
+#    - 显卡与音频通常同地址前缀、功能 .0/.1;按地址对应,别误用主板音频
+#    示例(仅为格式说明,ID 用占位符):
+#      03:00.0 VGA compatible controller [0300]: ... [<GPU ID>]
+#      03:00.1 Audio device [0403]: ... [<音频 ID>]
+#      → GPU ID=<GPU ID>,音频 ID=<音频 ID>,PCI 地址=03:00.0
+#    - 多块显卡时先按地址/型号确定目标,再用 lspci -nnk -s <地址> 单独核对
+#    - 并非所有显卡都有音频功能:没有对应音频就只填 GPU ID
 
-# 4) VFIO 绑定(GPU ID 必填;音频 ID 按实际存在与否)
+# 4) VFIO 绑定(把上一步查到的 ID 填进来;GPU ID 必填,音频 ID 按实际存在与否)
 echo "options vfio-pci ids=<GPU ID>[,<音频 ID>]" > /etc/modprobe.d/vfio.conf
 echo -e "vfio\nvfio_iommu_type1\nvfio_pci" >> /etc/modules
 update-initramfs -u -k all && reboot
@@ -42,6 +51,51 @@ update-initramfs -u -k all && reboot
 dmesg | grep -i -e DMAR -e IOMMU | head -3      # IOMMU enabled(Intel DMAR;AMD 亦会有 AMD-Vi)
 ls /sys/kernel/iommu_groups/ | wc -l
 lspci -nnk -s <GPU 地址>                          # Kernel driver in use: vfio-pci
+```
+
+**逐项就绪检查(全部通过再运行 `attach-gpu.sh` / `attach-all.sh`)**
+
+> 尖括号 `<...>` 是占位符,执行前替换为实际值(如 `03:00.0`);原样粘贴会被 bash 当成重定向符。
+
+```bash
+# 1) IOMMU 参数与分组
+cat /proc/cmdline | grep -oE 'intel_iommu=on|amd_iommu=on|iommu=pt'
+ls /sys/kernel/iommu_groups/ | wc -l              # 期望 >0
+
+# 2) 显卡/音频的当前驱动(关键;行尾 [vendor:device] 即 GPU/音频 ID)
+lspci -nnk | grep -A3 -iE 'VGA|Display|Audio'
+#    目标设备应为 Kernel driver in use: vfio-pci;若为 amdgpu/nvidia/i915,回到上面的绑定步骤
+
+# 3) vfio 模块与绑定
+lsmod | grep vfio
+ls -l /sys/bus/pci/drivers/vfio-pci/              # 应有目标设备的 0000:xx:xx.x 链接
+
+# 4) 目标显卡的 IOMMU 组(把地址换成实际值)
+GROUP=$(basename "$(readlink /sys/bus/pci/devices/0000:<GPU 地址>/iommu_group)")
+echo "group=$GROUP"
+ls /sys/kernel/iommu_groups/$GROUP/devices/
+
+# 5) 是否被其他 VM 占用(无输出=未占用)
+grep -rn 'hostpci' /etc/pve/qemu-server/
+
+# 6) VM 配置
+qm config <vmid> | grep -E '^(hostpci|vga|machine|bios|scsihw)'
+```
+
+判读:
+
+- **1**:`intel_iommu=on` / `amd_iommu=on` 与 `iommu=pt` 都在;IOMMU 分组数 > 0。
+- **2/3**:目标 GPU(及音频,若有)为 `vfio-pci`,且 `/sys/bus/pci/drivers/vfio-pci/` 有对应链接。
+- **4**:组内只有目标设备(可含 PCIe 根端口);混入 NVMe/网卡等宿主关键设备时,换插槽或评估 ACS。
+- **5/6**:没有其他 VM 占用;`machine: q35`、`hostpciN` 存在、主显卡时 `vga: none`(Windows 另需 `bios: ovmf`)。
+
+脚本自检:
+
+```bash
+bash attach-all.sh --vmid <vmid> --dry-run
+# GPU 尚未就绪时可先跳过:--skip-gpu
+# 若 lspci 已是 vfio-pci 但脚本仍报未检测到:
+bash -x scripts/attach-gpu.sh --vmid <vmid> --dry-run 2>&1 | tail -40
 ```
 
 ### 1.3 IOMMU 分组核对
@@ -59,6 +113,7 @@ ls -l /sys/kernel/iommu_groups/*/devices/ | grep '<GPU 地址前缀>'
 
 ```bash
 # hostpciN 用空闲槽位(attach-gpu.sh 会自动选);下面以 0/1 为例
+# 注意:hostpci 填的是 PCI 地址(如 03:00.0),不是 [vendor:device] ID
 # 显卡作为主显示(x-vga=1)直通
 qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1
 # 仅当显卡带音频功能时再加一条(地址以 lspci 为准,不一定是 .1)
