@@ -1,8 +1,8 @@
 # PVE PCIe 直通通用指南(显卡 / 整盘 / SATA 控制器)
 
 > 通用性:与客户机系统无关(Windows / Linux 发行版均适用)
-> **脚本化**:显卡挂载/回退用 [scripts/attach-gpu.sh](scripts/attach-gpu.sh)(attach|detach;`--yes`/`--expect-name`,自动检测 vfio 显示设备与 `.1` 音频,保留 `romfile=` 等旧选项,detach 按 PCI 地址且设备缺失可回退);整盘挂载/移除用 [scripts/attach-disk.sh](scripts/attach-disk.sh)(attach|detach;`--yes`/`--expect-name`,自动把 `/dev/sdX` 解析为 by-id,`--dry-run` 不提问,挂载/holder/系统盘守卫;设备缺失可 `--scsi-index` detach)
-> 实测环境:PVE 9.2 + RX 6650 XT(03:00.0 显卡 + 03:00.1 音频);WD 1TB 机械盘整盘直通
+> **脚本化**:显卡挂载/回退用 [scripts/attach-gpu.sh](scripts/attach-gpu.sh)(attach|detach;`--yes`/`--expect-name`,自动检测 vfio 显示设备,音频优先同总线 `.1`(非 .1 布局用 `--audio-id`/`--audio-addr`),保留 `romfile=` 等旧选项,detach 按 PCI 地址且设备缺失可回退);整盘挂载/移除用 [scripts/attach-disk.sh](scripts/attach-disk.sh)(attach|detach;`--yes`/`--expect-name`,自动把 `/dev/sdX` 解析为 by-id,`--dry-run` 不提问,挂载/holder/系统盘守卫;设备缺失可 `--scsi-index` detach)
+> 示例环境:见 [README.md](README.md)(作者实测,仅参考);命令中的 GPU/音频 ID、PCI 地址与磁盘 by-id 请按 `lspci -nn` / `lsblk` 替换
 > 关联:USB 设备直通见 [Xbox直通.md](Xbox直通.md)
 
 ---
@@ -18,30 +18,31 @@
 ### 1.2 宿主机一次性准备
 
 ```bash
-# 1) BIOS:开启 VT-d、Above 4G Decoding(8GB+ 显存卡必需);可选 ErP
+# 1) BIOS:开启 IOMMU(VT-d / SVM)、Above 4G Decoding(8GB+ 显存卡必需);可选 ErP
 
 # 2) 内核参数(/etc/default/grub → update-grub → 重启)
-#    GRUB_CMDLINE_LINUX_DEFAULT 追加:
-#    intel_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset  (Intel 示例)
+#    GRUB_CMDLINE_LINUX_DEFAULT 追加(按 CPU 平台二选一):
+#    Intel: intel_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset
+#    AMD:   amd_iommu=on   iommu=pt initcall_blacklists=sysfb_init nomodeset
 
-# 3) 查设备实际 ID(以实测为准,别抄示例)
+# 3) 查设备实际 ID(以实测为准,别抄示例;方括号内即 vendor:device)
 lspci -nn | grep -iE 'VGA|Audio'
 
 # 4) VFIO 绑定(显卡 ID + 音频 ID 一起)
-echo "options vfio-pci ids=1002:73ef,1002:ab28" > /etc/modprobe.d/vfio.conf
+echo "options vfio-pci ids=<GPU ID>,<音频 ID>" > /etc/modprobe.d/vfio.conf
 echo -e "vfio\nvfio_iommu_type1\nvfio_pci" >> /etc/modules
 update-initramfs -u -k all && reboot
 
 # 5) 验证
-dmesg | grep -i -e DMAR -e IOMMU | head -3      # IOMMU enabled
+dmesg | grep -i -e DMAR -e IOMMU | head -3      # IOMMU enabled(Intel DMAR;AMD 亦会有 AMD-Vi)
 ls /sys/kernel/iommu_groups/ | wc -l
-lspci -nnk -s 03:00.0                             # Kernel driver in use: vfio-pci
+lspci -nnk -s <GPU 地址>                          # Kernel driver in use: vfio-pci
 ```
 
 ### 1.3 IOMMU 分组核对
 
 ```bash
-ls -l /sys/kernel/iommu_groups/*/devices/ | grep '03:00'
+ls -l /sys/kernel/iommu_groups/*/devices/ | grep '<GPU 地址前缀>'
 ```
 
 - **同组设备必须整体直通**(否则无法启动或设备异常)
@@ -52,9 +53,9 @@ ls -l /sys/kernel/iommu_groups/*/devices/ | grep '03:00'
 
 ```bash
 # 显卡作为主显示(x-vga=1)直通
-qm set <vmid> -hostpci0 0000:03:00.0,pcie=1,x-vga=1
+qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1
 # 同卡 HDMI/DP 音频功能单独一条
-qm set <vmid> -hostpci1 0000:03:00.1,pcie=1
+qm set <vmid> -hostpci1 <音频地址>,pcie=1
 # 画面完全交给直通卡
 qm set <vmid> -vga none
 ```
@@ -64,7 +65,7 @@ GUI 等价:硬件 → 添加 → PCI 设备(勾选 PCI-Express / Primary GPU / A
 ### 1.5 客机内驱动与点亮顺序
 
 - **推荐先装驱动再挂卡**:先用标准 VGA 完成系统与驱动安装 → 关机挂卡 → 首次点亮成功率最高
-- Windows:装厂商驱动(AMD Adrenalin 等);Linux:amdgpu/nvidia 内核自带
+- Windows:装对应厂商驱动(AMD / NVIDIA / Intel);Linux:内核自带(AMD amdgpu / NVIDIA nvidia)
 - 挂卡后 **PVE 控制台(noVNC)黑屏 = 正常**,画面在物理输出上
 
 ### 1.6 回退维护法(需要 noVNC/虚拟显示时)
@@ -73,7 +74,7 @@ GUI 等价:硬件 → 添加 → PCI 设备(勾选 PCI-Express / Primary GPU / A
 # 回退(等效"临时禁用显卡")
 qm stop <vmid> && qm set <vmid> -delete hostpci0 && qm set <vmid> -vga std && qm start <vmid>
 # 恢复
-qm stop <vmid> && qm set <vmid> -hostpci0 0000:03:00.0,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+qm stop <vmid> && qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
 ```
 
 仅摘显卡保留音频时,QEMU 报 `Cannot reset device ... depends on group N` 警告——**无害,忽略**(复位依赖同卡另一功能,不阻塞运行)。
@@ -154,7 +155,7 @@ sudo mount /dev/vdb /mnt/data
 ### 2.5 ⚠️ 安全要点
 
 1. **数据清空发生在客户机内格式化那一步**——宿主侧操作全程不触碰数据
-2. **系统安装/重装时选盘认容量**:直通盘(无分区表)在 Windows 安装器里显示为"未分配",容量明显大于虚拟盘——**别把系统装上去**(区分:虚拟盘 128G vs 直通盘实际容量)
+2. **系统安装/重装时选盘认容量**:直通盘(无分区表)在 Windows 安装器里显示为"未分配",容量明显大于虚拟盘——**别把系统装上去**(区分:虚拟盘容量 vs 直通盘实际容量)
 3. 直通盘**宿主不要再挂载/使用**(双写风险)
 4. 需回收盘时:VM 关机 → `qm set <vmid> -delete scsi1` → 盘回到宿主可用
 

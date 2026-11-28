@@ -5,10 +5,10 @@
 # 适用:Bazzite(Deck/Desktop 均可),以 sudo 在 Bazzite 客机内执行
 # 配合 Bazzite部署指南.md 第 9-10 节使用
 #
-# ⚠️ 客机设备名与宿主机不同:不要照抄宿主 /dev/disk/by-id/ata-WDC...
+# ⚠️ 客机设备名与宿主机不同:不要照抄宿主机的 by-id(ata-… / nvme-…)
 #    先执行:lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
 #            ls -l /dev/disk/by-id/ | grep -v part
-#    常见: /dev/sdb、/dev/vdb 或 /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+#    常见: /dev/sdb、/dev/vdb 或 /dev/disk/by-id/scsi-0QEMU_...(以 lsblk 实测为准)
 #
 # 功能:
 #   1. 直通盘格式化 ext4(仅显式 YES;--skip-format 跳过)与持久挂载
@@ -27,7 +27,7 @@
 #
 # 用法:
 #   sudo ./bazzite-init.sh --disk /dev/sdb
-#   sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+#   sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘>
 #   sudo ./bazzite-init.sh --disk /dev/sdb --mount /var/mnt/games
 #   sudo ./bazzite-init.sh --disk /dev/sdb --skip-format    # 已有文件系统,仅挂载
 #   sudo ./bazzite-init.sh --disk /dev/sdb --force-format   # 重新格式化已托管盘

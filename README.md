@@ -56,9 +56,9 @@ PVE(Proxmox VE)平台相关的个人笔记与一键脚本:宿主直通(PCIe 显�
 | [win11-htpc-deploy.sh](scripts/win11-htpc-deploy.sh) | Windows 建机(OVMF / Secure Boot / TPM 2.0),用于直通/HTPC |
 | [win10-11-deploy.sh](scripts/win10-11-deploy.sh) | Windows 10/11/LTSC RDP 建机(无直通) |
 
-## 实测环境
+## 示例环境(作者实测,仅参考)
 
-下表是作者个人主机,各文档中的命令、硬件 ID 与参数均以此环境**实测为准**;环境不同时按实际情况调整,勿照抄。
+下表是作者个人主机的实测环境,**不是部署要求**;各文档中的硬件 ID、PCI 地址、磁盘 by-id 与参数请用本机 `lspci -nn` / `lsblk` 实测替换,勿照抄。
 
 | 项目 | 配置 |
 | --- | --- |

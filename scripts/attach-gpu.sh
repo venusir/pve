@@ -9,7 +9,8 @@
 #
 # 用法:
 #   ./attach-gpu.sh --vmid 200 attach
-#   ./attach-gpu.sh --vmid 200 --gpu 03:00.0 --audio-addr 03:00.1
+#   ./attach-gpu.sh --vmid 200 --gpu <GPU 地址> --audio-addr <音频地址>
+#   ./attach-gpu.sh --vmid 200 --audio-id <音频 PCI ID>   # 非 .1 布局时按 ID 搜索
 #   ./attach-gpu.sh --vmid 200 --yes --expect-name bazzite
 #   ./attach-gpu.sh --vmid 200 --no-xvga --replace-pci-options --dry-run
 #   ./attach-gpu.sh --vmid 200 detach
@@ -26,7 +27,7 @@ VMID=""
 ACTION="attach"
 GPU_ADDR=""
 AUDIO_ADDR=""
-AUDIO_ID="1002:ab28"
+AUDIO_ID=""
 XVGA=1
 REPLACE_OPTS=0
 EXPECT_NAME=""
@@ -77,8 +78,8 @@ trap 'echo "[失败] 终止于第 $LINENO 行: $BASH_COMMAND(状态 $?)" >&2' ER
 trap 'rc=$?; echo "[退出] $(date "+%F %T") 状态 $rc"' EXIT
 
 [[ -z "$VMID" || "$VMID" =~ ^[1-9][0-9]*$ ]] || die "--vmid 必须是正整数: $VMID"
-[[ "$AUDIO_ID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--audio-id 格式应为 XXXX:XXXX: $AUDIO_ID"
-AUDIO_ID=$(printf '%s' "$AUDIO_ID" | tr 'A-F' 'a-f')
+[[ -z "$AUDIO_ID" || "$AUDIO_ID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--audio-id 格式应为 XXXX:XXXX: $AUDIO_ID"
+[[ -z "$AUDIO_ID" ]] || AUDIO_ID=$(printf '%s' "$AUDIO_ID" | tr 'A-F' 'a-f')
 [[ $EUID -eq 0 ]] || die "请以 root 运行"
 [[ -n "$VMID" ]] || die "缺少 --vmid"
 CONF="/etc/pve/qemu-server/$VMID.conf"
@@ -167,16 +168,20 @@ resolve_audio() {
         fi
         die "音频 $candidate 未被 vfio-pci 接管(见 PCIe直通.md §1.2)"
     fi
-    mapfile -t found < <(detect_audio_by_id)
-    if [[ ${#found[@]} -eq 1 ]]; then
-        AUDIO_ADDR="${found[0]}"
-        return 0
-    elif [[ ${#found[@]} -gt 1 ]]; then
-        echo "[错误] 检测到多个音频设备($AUDIO_ID),请用 --audio-addr 指定:" >&2
-        printf '  - %s\n' "${found[@]}" >&2
-        exit 1
+    if [[ -n "$AUDIO_ID" ]]; then
+        mapfile -t found < <(detect_audio_by_id)
+        if [[ ${#found[@]} -eq 1 ]]; then
+            AUDIO_ADDR="${found[0]}"
+            return 0
+        elif [[ ${#found[@]} -gt 1 ]]; then
+            echo "[错误] 检测到多个音频设备($AUDIO_ID),请用 --audio-addr 指定:" >&2
+            printf '  - %s\n' "${found[@]}" >&2
+            exit 1
+        fi
+        warn "未按 --audio-id 检测到 vfio-pci 音频功能,只接入显卡(可用 --audio-addr 指定)"
+    else
+        warn "未检测到同总线 .1 音频;如需另一条音频请用 --audio-addr/--audio-id,只接入显卡"
     fi
-    warn "未检测到 vfio-pci 音频功能,只接入显卡"
     AUDIO_ADDR=""
 }
 
@@ -330,7 +335,7 @@ if [[ -z "$AUDIO_ADDR" ]]; then
     candidate="${GPU_ADDR%.*}.1"
     if [[ "$candidate" != "$GPU_ADDR" ]] && find_pci_line "$candidate" >/dev/null 2>&1; then
         AUDIO_ADDR="$candidate"
-    else
+    elif [[ -n "$AUDIO_ID" ]]; then
         mapfile -t found < <(detect_audio_by_id)
         [[ ${#found[@]} -eq 1 ]] && AUDIO_ADDR="${found[0]}"
     fi

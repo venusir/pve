@@ -2,7 +2,7 @@
 
 > 存档日期:2026-11-28(三阶段脚本重构版;原 Bazzite 游戏机 2026-06 部署、2026-09 退役)
 > 适用:Proxmox VE 8.x/9.x;**KVM 全虚拟化**(非 LXC——Bazzite 是完整桌面 OS,共享宿主内核的容器无法承载,显卡独占直通亦仅 KVM 支持)
-> 实测环境:i3-12100 + RX 6650 XT(03:00.0/03:00.1)+ Xbox 无线适配器(`045e:02fe`)+ WD 1TB 直通盘 + PVE 9.2
+> 示例环境:见 [README.md](README.md)(作者实测,仅参考);命令中的 GPU/音频 ID、PCI 地址与磁盘 by-id 请用 `lspci -nn` / `lsblk` 替换
 > 版本:Bazzite **Deck 游戏版**(`bazzite-deck-stable-live-amd64.iso`,gamescope 手柄优先)
 > 关联:[README.md](README.md) · [PCIe直通](PCIe直通.md) · [Xbox直通](Xbox直通.md)
 
@@ -16,9 +16,9 @@
 
 ## 1. 方案说明
 
-- 目标:客厅/电视旁的 Bazzite 游戏虚拟机——6650 XT 直通出画面、Xbox 手柄无线游玩、WD 1TB 直通为 Steam 游戏库
-- **画面承载**:Bazzite 官方仅支持"物理显示器"或 **HDMI/DP 假负载**(虚拟显示驱动不受支持)。本方案以**电视物理直连**为主;若需电视关闭时串流,买一个 HDMI 假负载插在 6650 XT 上即可
-- **显卡驱动**:Bazzite 镜像自带 amdgpu、Mesa/RADV 与 Vulkan,无需安装 AMD 厂商驱动;客机内核对见 §9.6
+- 目标:客厅/电视旁的 Bazzite 游戏虚拟机——直通显卡出画面、Xbox 手柄无线游玩、直通数据盘作为 Steam 游戏库
+- **画面承载**:Bazzite 官方仅支持"物理显示器"或 **HDMI/DP 假负载**(虚拟显示驱动不受支持)。本方案以**电视物理直连**为主;若需电视关闭时串流,买一个 HDMI 假负载插在直通显卡上即可
+- **显卡驱动**:Bazzite 镜像自带对应驱动(AMD: amdgpu + Mesa/RADV;NVIDIA 用 Bazzite NVIDIA 镜像),无需安装厂商驱动;客机内核对见 §9.6
 - 定位:**纯游戏机**。此前"Win11 兼顾影音"方案已放弃,沿革见 [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md) §11
 - 脚本分工(仓库 `scripts/`,ASCII raw URL,可在宿主机/客机直接 `curl`):
 
@@ -114,16 +114,15 @@ ls -lh /var/lib/vz/template/iso/bazzite-deck-stable-live-amd64.iso
 IOMMU/VFIO 的宿主配置沿用旧配置,不重复展开;异常时回查 [PCIe直通](PCIe直通.md) §1.2。
 
 ```bash
-# 显卡应已被 vfio-pci 接管
-lspci -nnk -s 03:00.0 | grep -A3
-lspci -nnk -s 03:00.1 | grep -A3
+# 显卡/音频应已被 vfio-pci 接管(地址与 ID 以实际 lspci 为准)
+lspci -nnk | grep -A3 -iE 'VGA|Display|Audio'
 
 # Xbox 适配器在位(旧款 VID:PID 可能是 045e:02e6)
 lsusb | grep -i 045e
 
-# WD 1TB 的 by-id 与宿主挂载状态
-ls -l /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
-findmnt /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
+# 直通盘的 by-id 与宿主挂载状态(<盘> 换成实际 by-id)
+ls -l /dev/disk/by-id/
+findmnt /dev/disk/by-id/<盘>
 ```
 
 **设备不能被其他 VM 占用**。快速扫描所有 VM 配置:
@@ -197,7 +196,7 @@ qm start <vmid>
 ### 6.2 Anaconda 安装流程
 
 1. **语言 / 区域 / 键盘**:选择系统语言、时区区域与键盘布局,确认输入法可用。
-2. **安装目标 (Installation Destination)**:只勾选那块 **128G 虚拟盘**(`scsi0`)。此时 WD 直通盘还没接入,不存在选错数据盘的风险;分区方式用**自动 (Automatic)**,安装会清空该虚拟盘。
+2. **安装目标 (Installation Destination)**:只勾选那块 **128G 虚拟盘**(`scsi0`)。此时直通盘还没接入,不存在选错数据盘的风险;分区方式用**自动 (Automatic)**,安装会清空该虚拟盘。
 3. **用户账户**:创建用户名与密码(该用户带 `sudo` 权限;官方不建议额外启用 root 账户)。记住用户名/密码,后续 SSH 与 `bazzite-init.sh` 的 `--user` 都要用。
 4. **网络**:安装阶段可不联网(需要时再在系统内配置)。
 5. **开始安装 (Begin Installation)** → 等待进度完成 → **重启 (Reboot)**。
@@ -329,26 +328,25 @@ chmod +x bazzite-init.sh
 # VM 必须已关机(直通配置要求冷启动)
 qm status <vmid>
 
-# 设备在位 + 已被 vfio-pci 接管
-lspci -nnk -s 03:00.0
-lspci -nnk -s 03:00.1
+# 设备在位 + 已被 vfio-pci 接管(地址/ID 以实际 lspci 为准)
+lspci -nnk | grep -A3 -iE 'VGA|Display|Audio'
 lsusb -d 045e:02fe                 # Xbox 适配器;旧款可能是 045e:02e6
-ls -l /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
+ls -l /dev/disk/by-id/<盘>
 
 # 盘未被宿主挂载
-findmnt /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
+findmnt /dev/disk/by-id/<盘>
 ```
 
 - `/root/scripts` 下有 `attach-all.sh` 和三个原语(`attach-gpu.sh` / `attach-usb.sh` / `attach-disk.sh`);
 - 直通盘不能已挂载、不能被其他 VM 引用(冲突会在预检时报错);
-- 物理连线:HDMI/DP 插 6650 XT 物理口,Xbox 适配器插宿主,电视开机并记住输入源。
+- 物理连线:HDMI/DP 插直通显卡物理口,Xbox 适配器插宿主,电视开机并记住输入源。
 
 ### 8.2 设备选择方式(哪些交互?)
 
 | 组件 | 默认/自动 | 是否交互 | 指定方式 |
 | --- | --- | --- | --- |
-| GPU + 音频 | 自动检测 vfio-pci 显示设备,音频取同总线 `.1`(或按 `1002:ab28` 搜索) | 否 | `--gpu` / `--audio-addr` / `--audio-id` |
-| USB | 默认 Xbox `045e:02fe`,不列设备菜单 | 否 | `--vidpid`;设备不在时预检直接失败;`--skip-usb` 跳过 |
+| GPU + 音频 | 自动检测 vfio-pci 显示设备,音频优先取同总线 `.1` | 否 | `--gpu` / `--audio-addr` / `--audio-id`(非 .1 布局) |
+| USB | 默认 Xbox 示例 `045e:02fe`,不列设备菜单 | 否 | `--vidpid`;设备不在时预检直接失败;`--skip-usb` 跳过 |
 | 直通盘 | 无默认 | **是**(未给 `--disk` 且不是 `--dry-run`/`--yes`):列出候选后输入编号 | `--disk`;`--dry-run` 只列候选;`--yes` 时必须给 `--disk` |
 | 最终确认 | 一次 `Y` | 是(除非 `--yes`) | `--yes --expect-name <VM名>` |
 
@@ -380,7 +378,7 @@ bash attach-all.sh --vmid <vmid>
 
 ```bash
 bash attach-all.sh --vmid <vmid> \
-  --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_... \
+  --disk /dev/disk/by-id/<盘> \
   --yes --expect-name bazzite
 ```
 
@@ -394,7 +392,7 @@ bash attach-all.sh --vmid <vmid> \
 
 - `attach-gpu.sh`:显卡 + 音频(自动检测 vfio-pci 显示设备与同总线 `.1` 音频,选空闲 `hostpciN`,默认 `x-vga=1`)
 - `attach-usb.sh`:Xbox 适配器(默认 VID:PID `045e:02fe`,`usb3=0`;已直通时显式 `--usb3` 会更新现有行)
-- `attach-disk.sh`:WD 1TB(自动选空闲 `scsiN`,整盘直通,不格式化;`/dev/sdX` 会解析为 by-id)
+- `attach-disk.sh`:直通数据盘(自动选空闲 `scsiN`,整盘直通,不格式化;`/dev/sdX` 会解析为 by-id)
 - `qm set -vga none`、`qm set -startup order=1`
 - 最后用 `qm config` 核对 `hostpci*`、`usb*`、`scsi*`、`vga: none`、`startup: order=1`
 
@@ -423,11 +421,11 @@ conf 备份位置:`/root/backup/vm-<vmid>-attach-<时间戳>-<pid>.conf`。
 `qm config <vmid>` 应出现(新 VM 通常为):
 
 ```text
-hostpci0: 03:00.0,pcie=1,x-vga=1
-hostpci1: 03:00.1,pcie=1
+hostpci0: <GPU 地址>,pcie=1,x-vga=1
+hostpci1: <音频地址>,pcie=1
 vga: none
-usb0: host=045e:02fe,usb3=0
-scsi1: /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_...
+usb0: host=<VID:PID>,usb3=0
+scsi1: /dev/disk/by-id/<盘>
 startup: order=1
 ```
 
@@ -442,7 +440,7 @@ startup: order=1
   - `VM 名称不匹配` → 用 `--expect-name <实际名称>`;
   - `--yes 模式必须同时给 --expect-name` / `--yes 模式必须用 --disk` → 补齐参数;
   - `未被 vfio-pci 接管` → 回到 [PCIe直通](PCIe直通.md) §1.2 配置;
-  - `宿主机未检测到 045e:02fe` → 适配器没插好/被宿主占用,或用 `--vidpid`/`--skip-usb`;
+  - `宿主机未检测到 <VID:PID>` → 设备没插好/被宿主占用,或用 `--vidpid`/`--skip-usb`;
   - `无候选盘` / `盘已被其他 VM 使用` → 检查挂载、holder 与其他 VM 配置。
 
 **回退**(逐项移除,不动数据;设备缺失也可执行):
@@ -450,7 +448,7 @@ startup: order=1
 ```bash
 bash attach-gpu.sh --vmid <vmid> detach
 bash attach-usb.sh --vmid <vmid> --vidpid 045e:02fe detach
-bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_... detach
+bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/<盘> detach
 # 盘/显卡设备已拔掉、不知道原 by-id 时:
 bash attach-disk.sh --vmid <vmid> --scsi-index 1 detach   # 仅删除 /dev/... 直通行,拒绝系统盘卷
 qm set <vmid> -delete startup
@@ -467,7 +465,7 @@ qm set <vmid> -vga std
 qm start <vmid>
 ```
 
-- 画面应出现在电视(HDMI/DP 接 6650 XT 物理口);**noVNC 黑屏属正常**(§8 已设 `vga none`)。
+- 画面应出现在电视(HDMI/DP 接直通显卡物理口);**noVNC 黑屏属正常**(§8 已设 `vga none`)。
 - Deck 镜像首启直接进 Steam 游戏模式;首次启动要做部署收尾,可能比日常慢 1–2 分钟。
 - SSH 应仍然可用(直通不影响网络),可远程确认会话:
 
@@ -481,15 +479,15 @@ systemctl --user status gamescope-session-plus@steam.service   # active 即正�
 
 ### 9.2 在客机内找直通盘
 
-**不要照抄宿主机的 `/dev/disk/by-id/ata-WDC...`**——那是宿主视角。客机内看到的是 QEMU virtio-scsi 设备:
+**不要照抄宿主机的 by-id(ata-… / nvme-…)**——那是宿主视角。客机内看到的是 QEMU virtio-scsi 设备:
 
 ```bash
 lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
 ls -l /dev/disk/by-id/ | grep -v part
 ```
 
-- 常见名称:`/dev/sdb`、`/dev/vdb`,或 `/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1`。
-- 按**容量/型号**认准那块 1TB 盘,不要选 128G 的系统盘(`scsi0`);`drive-scsi1` 通常对应 `scsi1`。
+- 常见名称:`/dev/sdb`、`/dev/vdb`,或 `/dev/disk/by-id/<客机内盘>`。
+- 按**容量/型号**认准直通盘,不要选系统盘(`scsi0`);具体 `scsiN` 与 by-id 的对应关系用 `lsblk` 确认。
 - 此时盘一般**没有文件系统**(FSTYPE 为空),属正常——下一步脚本会格式化。
 - 记下完整路径,后面 `--disk` 直接用它;如果盘上已有数据,先确认可以清空。
 
@@ -502,7 +500,7 @@ ls -l /dev/disk/by-id/ | grep -v part
 ```bash
 chmod +x bazzite-init.sh
 sudo ./bazzite-init.sh --dry-run \
-  --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+  --disk /dev/disk/by-id/<客机内盘>
 ```
 
 计划会列出:设备/父盘/容量、文件系统与是否将格式化、挂载点、属主、SteamLibrary、fstab 状态、sshd 状态、Steam 形态。**dry-run 不做任何修改。**
@@ -511,7 +509,7 @@ sudo ./bazzite-init.sh --dry-run \
 
 ```bash
 sudo ./bazzite-init.sh \
-  --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+  --disk /dev/disk/by-id/<客机内盘>
 ```
 
 执行顺序:
@@ -598,31 +596,31 @@ dmesg | grep -i xone | tail
 
 - gamescope 默认按电视 EDID 输出;需强制分辨率/刷新率时,在 Steam 游戏启动选项加:
   `gamescope -W 3840 -H 2160 -r 60 -- %command%`
-- 电视关闭后 gamescope 会话可能退出:保持电视开机,或给 6650 XT 插 **HDMI 假负载**(官方推荐做法)。
+- 电视关闭后 gamescope 会话可能退出:保持电视开机,或给直通显卡插 **HDMI 假负载**(官方推荐做法)。
 - 串流(Sunshine/Moonlight)同样需要电视开着或假负载,详见 §11。
 - 桌面模式分辨率在 KDE 显示设置里调;noVNC 此时仍是黑屏,属正常。
 
 ### 9.6 客机显卡驱动核对(可选)
 
-Bazzite 镜像自带 **amdgpu 内核驱动、Mesa/RADV 与 Vulkan**,不需要、也不建议安装 AMD 厂商驱动(amdgpu-pro)。直通后有画面但担心“没走显卡/软件渲染”时,在客机内核对:
+Bazzite 镜像自带对应显卡驱动(AMD: amdgpu + Mesa/RADV;NVIDIA 用 Bazzite NVIDIA 镜像),不需要安装厂商驱动;AMD 也无需 amdgpu-pro。直通后有画面但担心“没走显卡/软件渲染”时,在客机内核对:
 
 ```bash
 # 客机内:地址与宿主不同,以客机 lspci 为准
-lspci -nnk | grep -A3 -iE 'VGA|Display'      # 期望 Kernel driver in use: amdgpu
+lspci -nnk | grep -A3 -iE 'VGA|Display'      # AMD 期望 amdgpu;NVIDIA 期望 nvidia
 ls -l /dev/dri/                              # 期望 card0 / renderD128
-lsmod | grep amdgpu
-sudo dmesg | grep -iE 'amdgpu|drm' | tail -20
+lsmod | grep -E 'amdgpu|nvidia'
+sudo dmesg | grep -iE 'amdgpu|nvidia|drm' | tail -20
 
-# 图形栈:应为 Mesa/radeonsi + RADV,而不是 llvmpipe
+# 图形栈:应为 Mesa/radeonsi(AMD)或厂商驱动(NVIDIA),而不是 llvmpipe
 glxinfo -B | grep -E 'OpenGL renderer|OpenGL version'
 vulkaninfo --summary | grep -E 'driverName|deviceName'
 ```
 
 判断与处理:
 
-- `glxinfo` 显示 **llvmpipe** = 软件渲染:确认 `amdgpu` 已加载、客机 `/proc/cmdline` 没有 `nomodeset`;必要时 `sudo ujust update` 后重启。
+- `glxinfo` 显示 **llvmpipe** = 软件渲染:确认对应驱动已加载(AMD `amdgpu` / NVIDIA `nvidia`)、客机 `/proc/cmdline` 没有 `nomodeset`;必要时 `sudo ujust update` 后重启。
 - `lspci` 看不到显卡:回宿主 `qm config <vmid>` 核对 `hostpci` 是否存在,并冷启动 VM。
-- 看到显卡但 `Kernel driver in use` 不是 `amdgpu`:更新 Bazzite、查 `dmesg` 固件报错;本指南基于 AMD,NVIDIA 需改用 Bazzite NVIDIA 镜像(不在本文范围)。
+- 看到显卡但 `Kernel driver in use` 不是 `amdgpu`/`nvidia`:更新 Bazzite、查 `dmesg` 固件报错;NVIDIA 必须使用 Bazzite NVIDIA 镜像。
 - 桌面正常但游戏/Steam 异常:先看 gamescope 会话与显示/假负载(§9.5),不一定是驱动问题。
 
 ## 10. Steam 使用额外存储
@@ -724,7 +722,7 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([PCIe直通](PCIe直通.md) §1.6) |
 | 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志;驱动核对见 §9.6 |
 | 客机 `lspci` 看不到直通显卡 | 宿主 `qm config` 核对 `hostpci`;冷启动 VM |
-| `glxinfo` 显示 llvmpipe / 游戏卡顿 | 软件渲染:查 `amdgpu`、`dmesg`、客机 `nomodeset`;更新后重启 |
+| `glxinfo` 显示 llvmpipe / 游戏卡顿 | 软件渲染:查对应驱动(`amdgpu`/`nvidia`)、`dmesg`、客机 `nomodeset`;更新后重启 |
 | Vulkan/OpenGL 初始化失败 | 确认 Mesa/RADV 生效;`vulkaninfo` 查看详情;更新 Bazzite |
 | 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select desktop` |
 | 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `/sys/class/xone/dongle0` → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
@@ -757,20 +755,20 @@ qm set <vmid> -boot order=scsi0
 qm start <vmid>
 
 # 直通接入 / 回退(宿主,关机)
-bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC... --dry-run
-bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC...
-bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC... --yes --expect-name bazzite
+bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/<盘> --dry-run
+bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/<盘>
+bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/<盘> --yes --expect-name bazzite
 bash attach-gpu.sh --vmid <vmid> detach
 bash attach-usb.sh --vmid <vmid> --vidpid 045e:02fe detach
-bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC... detach
+bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/<盘> detach
 bash attach-disk.sh --vmid <vmid> --scsi-index 1 detach
 
 # 客机内(SSH)
 curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 -o bazzite-init.sh.tmp \
   "https://raw.githubusercontent.com/venusir/pve/main/scripts/bazzite-init.sh" \
   && bash -n bazzite-init.sh.tmp && mv -f bazzite-init.sh.tmp bazzite-init.sh && chmod +x bazzite-init.sh
-sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1 --dry-run
-sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘> --dry-run
+sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘>
 findmnt /var/mnt/games
 ls -ld /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
 systemctl --user status gamescope-session-plus@steam.service

@@ -2,7 +2,7 @@
 
 > 存档日期:2026-09-05(全流程实测修订;单文档化合并重装、企业版与 Web 界面建机存档)
 > 适用:Proxmox VE 8.x/9.x;Windows 10 / Windows 11
-> 实测环境:i3-12100 + RX 6650 XT + PVE 9.2 + 两阶段脚本
+> 示例环境:见 [README.md](README.md)(作者实测,仅参考);硬件 ID/PCI 地址请按本机 `lspci`/`lsblk` 替换
 > 关联(顶层 PVE 通用直通指南):[PCIe直通](PCIe直通.md) / [Xbox直通](Xbox直通.md)
 
 ---
@@ -28,9 +28,9 @@ dmesg | grep -i -e DMAR -e IOMMU | head -3
 lspci -nnk | grep -A3 -iE 'VGA|Display controller'
 ```
 
-未配置过直通的机器按以下就位(Intel 示例;详见 [PCIe直通](PCIe直通.md)):
-1. BIOS:开 **VT-d**、**Above 4G Decoding**(大显存卡必需)、ErP(可选)
-2. `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT` 追加 `intel_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset` → `update-grub` → 重启
+未配置过直通的机器按以下就位(Intel / AMD 平台;详见 [PCIe直通](PCIe直通.md)):
+1. BIOS:开 **VT-d / SVM(IOMMU)**、**Above 4G Decoding**(大显存卡必需)、ErP(可选)
+2. `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT` 追加(按平台二选一):Intel `intel_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset`;AMD `amd_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset` → `update-grub` → 重启
 3. `/etc/modprobe.d/vfio.conf` 写 `options vfio-pci ids=<显卡ID>,<音频ID>`(以 `lspci -nn` 实测为准),`/etc/modules` 加 `vfio vfio_iommu_type1 vfio_pci` → `update-initramfs -u -k all` → 重启
 4. 验证:`lspci -nnk` 显示 `Kernel driver in use: vfio-pci`
 
@@ -170,7 +170,7 @@ startup: order=1
 ```
 
 **通用化适配**:
-- 非 6650 XT 显卡:脚本按 ID 检测 `1002:73ef`/`1002:ab28`,其他型号先 `--gpu <地址>` 指定;音频另行添加
+- 脚本自动检测 vfio 显示设备与同总线 `.1` 音频;多块显卡或特殊布局用 `--gpu <地址>` / `--audio-addr <地址>` 指定
 - 其他 USB 设备:`qm set <vmid> -usbN host=<VID:PID>`;整盘直通:`qm set <vmid> -scsiN /dev/disk/by-id/<盘>`(详见 [PCIe直通.md](PCIe直通.md) 与 [Xbox直通.md](Xbox直通.md))
 
 **⚠️ 注意事项**:
@@ -182,12 +182,12 @@ startup: order=1
   qm stop <vmid> && qm set <vmid> -hostpci0 <地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
   ```
 - 仅摘显卡保留音频时 QEMU 报 `Cannot reset device ... depends on group N` 警告**无害,忽略**
-- **显卡驱动先行再挂卡**:趁显卡未挂(noVNC 状态)先把厂商驱动(AMD Adrenalin 等)装好,首次点亮容错最高
+- **显卡驱动先行再挂卡**:趁显卡未挂(noVNC 状态)先把对应厂商驱动(AMD / NVIDIA / Intel)装好,首次点亮容错最高
 
 ## 8. 点亮画面与 Windows 收尾
 
 1. `qm start <vmid>` → 画面在物理显示器(noVNC 黑屏正常);RDP 可全程远程操作
-2. 设备管理器确认:显卡 / HDMI 音频(AMD High Definition Audio)/ USB 设备三项在位
+2. 设备管理器确认:显卡 / HDMI 音频(名称随厂商)/ USB 设备三项在位
 3. 显示设置:显示器原生分辨率;音量输出选 HDMI
 4. **磁盘管理**(`Win+X`):直通盘显示"未初始化"或"脱机" → 右键**联机**(如脱机)→ 初始化 **GPT** → 新建卷 **NTFS** → 分配盘符(数据清空发生在此,确认无保留再动手)
 5. 若画面异常:先确认线/输入源 → 回退法(§7)排查;驱动问题重装后恢复直通
@@ -259,11 +259,11 @@ qm config <vmid> | grep -E '^(hostpci|usb|vga|scsi|startup|boot|agent|ostype)'
 
 ### 缘起
 
-在线流媒体(Netflix 4K 等)的 DRM 只认 Windows 的 Edge/PlayReady 且要求显卡物理输出——Linux 容器/虚拟机无解,故尝试用 Win11 VM + RX 6650 XT 直通搭建客厅 HTPC(游戏 + 流媒体)。
+在线流媒体(Netflix 4K 等)的 DRM 只认 Windows 的 Edge/PlayReady 且要求显卡物理输出——Linux 容器/虚拟机无解,故尝试用 Win11 VM + 独立显卡直通搭建客厅 HTPC(游戏 + 流媒体)。
 
 ### 已验证可行的部分(部署侧全部跑通)
 
-- GPU 直通(6650 XT + HDMI 音频)、USB/硬盘直通、AMD 驱动、RDP(`mstsc /admin`)、自动登录、开机自启链
+- GPU 直通(独立显卡 + HDMI 音频)、USB/硬盘直通、厂商驱动、RDP(`mstsc /admin`)、自动登录、开机自启链
 - Netflix 4K 链路要素:Edge(PlayReady)+ HEVC 视频扩展(`ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq`)+ HDCP 2.2 物理直连;验证用正片播放时 `Ctrl+Alt+Shift+D` 看 2160p(测试片无 DRM 不能验证)
 - **遥控/手柄控制边界**:Xbox 手柄在 RDP 会话无效;电视遥控(Flirc→键盘)d-pad 只对"客厅化 UI"(Netflix 网页、Steam 大屏、Kodi)有效;**通用桌面网页(YouTube/B 站等)不支持方向键选择框**,纯遥控不适用
 

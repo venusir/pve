@@ -5,6 +5,7 @@
 # 调用同目录原语:attach-gpu.sh / attach-usb.sh / attach-disk.sh
 # 真跑前先对每个启用组件做 --dry-run 预检;随后只确认一次。
 # 任一步取消/失败/最终校验失败时,自动恢复本次 conf 备份(VM 必须 stopped)。
+# USB 默认 VID:PID 为 Xbox 045e:02fe(示例);其他设备用 --vidpid,不需要则 --skip-usb。
 #
 # 交互模式只确认一次;磁盘选择在确认前完成(选择不算确认)。
 # --dry-run 不提问、不备份、不修改。
@@ -16,7 +17,8 @@
 #   ./attach-all.sh --vmid 200 --disk /dev/disk/by-id/ata-XXXX --yes --expect-name bazzite
 #   ./attach-all.sh --vmid 200 --skip-usb --skip-disk
 #   ./attach-all.sh --vmid 200 --no-startup --no-xvga
-#   ./attach-all.sh --vmid 200 --gpu 03:00.0 --audio-addr 03:00.1
+#   ./attach-all.sh --vmid 200 --gpu <GPU 地址> --audio-addr <音频地址>
+#   ./attach-all.sh --vmid 200 --audio-id <音频 PCI ID>   # 非 .1 布局时按 ID 搜索
 #
 # 回退用各原语 detach(本脚本只负责接入):
 #   attach-gpu.sh --vmid 200 detach
@@ -34,10 +36,10 @@ ORIG_ARGS=("$@")
 VMID=""
 GPU_ADDR=""
 AUDIO_ADDR=""
-AUDIO_ID="1002:ab28"
+AUDIO_ID=""
 XVGA=1
 REPLACE_OPTS=0
-VIDPID="045e:02fe"
+VIDPID="045e:02fe"   # Xbox 示例默认;其他设备用 --vidpid
 VIDPID_GIVEN=0
 USB3=0
 DISK=""
@@ -100,7 +102,7 @@ trap 'rc=$?; echo "[退出] $(date "+%F %T") 状态 $rc"' EXIT
 [[ -n "$VMID" ]] || die "缺少 --vmid"
 [[ "$VMID" =~ ^[1-9][0-9]*$ && "$VMID" -ge 100 ]] || die "--vmid 必须是 >=100 的整数: $VMID"
 [[ -z "$SCSI_IDX" || "$SCSI_IDX" =~ ^(0|[1-9][0-9]*)$ ]] || die "--scsi-index 必须是非负整数(不允许前导零): $SCSI_IDX"
-[[ "$AUDIO_ID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--audio-id 格式应为 XXXX:XXXX: $AUDIO_ID"
+[[ -z "$AUDIO_ID" || "$AUDIO_ID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--audio-id 格式应为 XXXX:XXXX: $AUDIO_ID"
 [[ "$VIDPID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--vidpid 格式应为 XXXX:XXXX: $VIDPID"
 [[ $EUID -eq 0 ]] || die "请以 root 运行"
 
@@ -202,7 +204,7 @@ fi
 GPU_ARGS=()
 [[ -n "$GPU_ADDR" ]] && GPU_ARGS+=(--gpu "$GPU_ADDR")
 [[ -n "$AUDIO_ADDR" ]] && GPU_ARGS+=(--audio-addr "$AUDIO_ADDR")
-GPU_ARGS+=(--audio-id "$AUDIO_ID")
+[[ -n "$AUDIO_ID" ]] && GPU_ARGS+=(--audio-id "$AUDIO_ID")
 [[ $XVGA -eq 0 ]] && GPU_ARGS+=(--no-xvga)
 [[ $REPLACE_OPTS -eq 1 ]] && GPU_ARGS+=(--replace-pci-options)
 
