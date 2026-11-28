@@ -577,20 +577,17 @@ else
     DOWNLOAD=1
 fi
 
-CURL_LOG=$(mktemp) || die "无法创建 curl 日志临时文件"
-cleanup_curl_log() { rm -f "${CURL_LOG:-}"; }
-trap 'rc=$?; cleanup_curl_log; echo "[退出] $(date "+%F %T") $(basename "$0") 结束,状态 $rc"' EXIT
-
 if [[ $DOWNLOAD -eq 1 ]]; then
     log "开始下载(支持断点续传): $ISO_FILE"
     CURL_RC=0
+    CURL_META=$(mktemp) || die "无法创建 curl 状态临时文件"
+    # 进度条走 stderr 直达终端;仅把 -w 的 HTTP 状态码收到临时文件
     curl -fL --retry 5 --retry-delay 5 --retry-all-errors --retry-connrefused \
         --connect-timeout 15 --speed-time 60 --speed-limit 1024 --progress-bar \
-        -C - -o "$PART" "$URL" 2>"$CURL_LOG" || CURL_RC=$?
+        -C - -o "$PART" -w '%{http_code}' "$URL" >"$CURL_META" || CURL_RC=$?
+    HTTP_CODE=$(tail -n 1 "$CURL_META" 2>/dev/null || true)
+    rm -f "$CURL_META"
     if [[ $CURL_RC -ne 0 ]]; then
-        if [[ -f "$CURL_LOG" ]]; then
-            tail -n 8 "$CURL_LOG" >&2 || true
-        fi
         PART_SHA=""
         [[ -f "$PART" ]] && PART_SHA=$(hash_file "$PART")
         if [[ -n "$PART_SHA" && -n "$EXPECTED_SHA" && "$PART_SHA" == "$EXPECTED_SHA" ]]; then
@@ -598,7 +595,7 @@ if [[ $DOWNLOAD -eq 1 ]]; then
         else
             RANGE_FAIL=0
             [[ $CURL_RC -eq 33 || $CURL_RC -eq 36 ]] && RANGE_FAIL=1
-            grep -q '416' "$CURL_LOG" 2>/dev/null && RANGE_FAIL=1
+            [[ "$HTTP_CODE" == "416" ]] && RANGE_FAIL=1
             if [[ $RANGE_FAIL -eq 1 ]]; then
                 if [[ ! -f "$PART" ]]; then
                     die "服务器不支持续传且没有可用 .part;请用 --force 从头下载"
@@ -613,8 +610,6 @@ if [[ $DOWNLOAD -eq 1 ]]; then
             fi
         fi
     fi
-    cleanup_curl_log
-    trap 'rc=$?; echo "[退出] $(date "+%F %T") $(basename "$0") 结束,状态 $rc"' EXIT
 fi
 
 ACTUAL_SIZE=$(stat -c '%s' "$PART" 2>/dev/null || echo 0)
