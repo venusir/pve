@@ -322,31 +322,84 @@ chmod +x bazzite-init.sh
 
 ## 8. 接入直通(关机状态)
 
-物理准备:HDMI/DP 插 6650 XT 物理口、Xbox 适配器插宿主、电视开机并记住输入源。
+### 8.1 前置检查
 
 ```bash
-qm stop <vmid>
-cd /root/scripts
+# VM 必须已关机(直通配置要求冷启动)
+qm status <vmid>
 
-# 先审计划(不应交互提问)
-bash attach-all.sh --vmid <vmid> \
-  --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_... --dry-run
+# 设备在位 + 已被 vfio-pci 接管
+lspci -nnk -s 03:00.0
+lspci -nnk -s 03:00.1
+lsusb -d 045e:02fe                 # Xbox 适配器;旧款可能是 045e:02e6
+ls -l /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
 
-# 真实接入(只确认一次)
-bash attach-all.sh --vmid <vmid> \
-  --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_...
+# 盘未被宿主挂载
+findmnt /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
 ```
 
-组合脚本会:**先对每个启用组件做一次 `--dry-run` 预检** → 展示完整计划 → 只确认一次 → 备份 conf → 执行:
+- `/root/scripts` 下有 `attach-all.sh` 和三个原语(`attach-gpu.sh` / `attach-usb.sh` / `attach-disk.sh`);
+- 直通盘不能已挂载、不能被其他 VM 引用(冲突会在预检时报错);
+- 物理连线:HDMI/DP 插 6650 XT 物理口,Xbox 适配器插宿主,电视开机并记住输入源。
+
+### 8.2 设备选择方式(哪些交互?)
+
+| 组件 | 默认/自动 | 是否交互 | 指定方式 |
+| --- | --- | --- | --- |
+| GPU + 音频 | 自动检测 vfio-pci 显示设备,音频取同总线 `.1`(或按 `1002:ab28` 搜索) | 否 | `--gpu` / `--audio-addr` / `--audio-id` |
+| USB | 默认 Xbox `045e:02fe`,不列设备菜单 | 否 | `--vidpid`;设备不在时预检直接失败;`--skip-usb` 跳过 |
+| 直通盘 | 无默认 | **是**(未给 `--disk` 且不是 `--dry-run`/`--yes`):列出候选后输入编号 | `--disk`;`--dry-run` 只列候选;`--yes` 时必须给 `--disk` |
+| 最终确认 | 一次 `Y` | 是(除非 `--yes`) | `--yes --expect-name <VM名>` |
+
+- 自动检测到**多块** vfio 显卡/音频时,脚本会列出并要求 `--gpu` / `--audio-addr` 指定;找不到音频时只警告并仅接显卡。
+- USB **不按设备名选择**,只按 VID:PID;要接其他设备必须显式 `--vidpid`。
+- 磁盘选择发生在最终确认之前,「选择不算确认」;输入非编号会取消。
+
+### 8.3 推荐流程
+
+**① 干跑(必做,只读)**
+
+```bash
+qm stop <vmid>      # 运行中先关机
+cd /root/scripts
+bash attach-all.sh --vmid <vmid> --dry-run
+```
+
+会逐组件预检,并列出可直通的磁盘候选;不提问、不备份、不修改。
+
+**② 交互接入**
+
+```bash
+bash attach-all.sh --vmid <vmid>
+```
+
+顺序:预检 → 列磁盘候选并输入编号 → 展示完整计划 → 输 `Y` 确认 → 备份 conf → 执行。
+
+**③ 非交互接入(自动化)**
+
+```bash
+bash attach-all.sh --vmid <vmid> \
+  --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_... \
+  --yes --expect-name bazzite
+```
+
+`--yes` 无任何提示,因此必须同时给 `--expect-name`;磁盘组件启用时还必须给 `--disk`。
+
+常用变体:`--skip-gpu` / `--skip-usb` / `--skip-disk`、`--no-startup`、`--no-xvga`、`--scsi-index N`。
+
+### 8.4 脚本执行内容
+
+**逐组件 `--dry-run` 预检** → 展示计划 → 只确认一次 → 备份 conf → 执行:
 
 - `attach-gpu.sh`:显卡 + 音频(自动检测 vfio-pci 显示设备与同总线 `.1` 音频,选空闲 `hostpciN`,默认 `x-vga=1`)
 - `attach-usb.sh`:Xbox 适配器(默认 VID:PID `045e:02fe`,`usb3=0`;已直通时显式 `--usb3` 会更新现有行)
 - `attach-disk.sh`:WD 1TB(自动选空闲 `scsiN`,整盘直通,不格式化;`/dev/sdX` 会解析为 by-id)
 - `qm set -vga none`、`qm set -startup order=1`
+- 最后用 `qm config` 核对 `hostpci*`、`usb*`、`scsi*`、`vga: none`、`startup: order=1`
 
-**任一步取消/失败或最终校验失败,会自动恢复本次 conf 备份**(VM 必须 stopped);恢复失败会退出 4 并打印备份路径。预检失败不会做任何修改。
+conf 备份位置:`/root/backup/vm-<vmid>-attach-<时间戳>-<pid>.conf`。
 
-常用参数:
+### 8.5 参数速查
 
 | 参数 | 说明 |
 | --- | --- |
@@ -354,9 +407,9 @@ bash attach-all.sh --vmid <vmid> \
 | `--scsi-index N` | 指定直通盘的 scsi 索引(默认自动找空闲) |
 | `--gpu ADDR` / `--audio-addr ADDR` / `--audio-id ID` | 非默认硬件时指定;音频默认由 GPU 同总线 `.1` 推导 |
 | `--replace-pci-options` | 重设 hostpci 时丢弃 `romfile=` 等旧选项(默认保留) |
-| `--vidpid ID` | Xbox 适配器 VID:PID(旧款可能是 `045e:02e6`) |
+| `--vidpid ID` | USB 设备 VID:PID(Xbox 默认 `045e:02fe`,旧款可能是 `045e:02e6`) |
 | `--usb3` | 显式 `usb3=1`;默认 `usb3=0` |
-| `--skip-gpu` / `--skip-usb` / `--skip-disk` | 跳过组件 |
+| `--skip-gpu` / `--skip-usb` / `--skip-disk` | 跳过对应组件 |
 | `--no-xvga` | GPU 不作为主显示;此时不设 `vga none` |
 | `--no-startup` | 不设开机自启 |
 | `--allow-unstable-devpath` | 允许 `/dev/sdX` 写进 conf(默认必须解析到 by-id) |
@@ -364,7 +417,9 @@ bash attach-all.sh --vmid <vmid> \
 | `--yes` | 全流程无提示(自动化);必须同时给 `--expect-name`;磁盘组件启用时还必须给 `--disk` |
 | `--dry-run` | 只读预检 + 计划,不备份/不修改 |
 
-**成功标志**(`qm config <vmid>`,新 VM 通常为):
+### 8.6 成功标志
+
+`qm config <vmid>` 应出现(新 VM 通常为):
 
 ```text
 hostpci0: 03:00.0,pcie=1,x-vga=1
@@ -376,6 +431,18 @@ startup: order=1
 ```
 
 > 索引可能因已有设备顺延(如 `hostpci2`、`usb1`、`scsi2`),地址可能带 `0000:` 前缀,以实际 `qm config` 为准。手动硬改过 `romfile=` 等 hostpci 选项时,重跑默认保留;要清掉用 `--replace-pci-options`。
+
+### 8.7 失败与回滚
+
+- **预检失败**:不会做任何修改;按提示修设备/挂载/VM 状态后重跑。
+- **取消 / 任一步失败 / 最终校验失败**:自动恢复本次 conf 备份,退出 1;恢复失败退出 4 并打印备份路径。
+- 常见预检错误:
+  - `VM 当前状态为 running,必须先关机` → `qm stop <vmid>`;
+  - `VM 名称不匹配` → 用 `--expect-name <实际名称>`;
+  - `--yes 模式必须同时给 --expect-name` / `--yes 模式必须用 --disk` → 补齐参数;
+  - `未被 vfio-pci 接管` → 回到 [PCIe直通](PCIe直通.md) §1.2 配置;
+  - `宿主机未检测到 045e:02fe` → 适配器没插好/被宿主占用,或用 `--vidpid`/`--skip-usb`;
+  - `无候选盘` / `盘已被其他 VM 使用` → 检查挂载、holder 与其他 VM 配置。
 
 **回退**(逐项移除,不动数据;设备缺失也可执行):
 
