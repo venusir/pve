@@ -232,8 +232,9 @@ qm start <vmid>
 - Deck 镜像首次启动会自动进入 **Steam 游戏模式 (gamescope)**;游戏模式需要 Steam 账户,没有账户时先切桌面模式。
 - 切桌面模式:游戏模式电源菜单 → **切换到桌面模式**;或 `Ctrl+Alt+F3` 进 TTY(noVNC 下可用控制台菜单的「发送组合键」),登录后执行:
   ```bash
-  sudo steamos-session-select desktop
+  sudo steamos-session-select plasma
   ```
+  > Bazzite 的会话名以 `steamos-session-select` 无参数输出为准:KDE 用 `plasma`,GNOME 镜像用 `gnome`;`desktop` 是 SteamOS 写法,在 Bazzite 会报 `Unrecognized session`。
 - noVNC 分辨率低属正常;切回图形会话用 `Ctrl+Alt+F1` / `F2`(以实际会话为准)。
 
 ### 7.2 确认网络
@@ -475,7 +476,7 @@ systemctl --user status gamescope-session-plus@steam.service   # active 即正�
 ```
 
 - 电视无画面:先确认线接在直通卡、电视输入源正确;仍无画面按 [PCIe直通](PCIe直通.md) §1.6 回退排查。
-- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `sudo steamos-session-select desktop`。
+- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `sudo steamos-session-select plasma`(会话名以无参数运行 `steamos-session-select` 的输出为准)。
 
 ### 9.2 在客机内找直通盘
 
@@ -583,9 +584,12 @@ grep -A2 'BEGIN bazzite-init' /etc/fstab
 
 ```bash
 lsusb -d 045e:02fe
-ls /sys/class/xone/          # 出现 dongle0 = xone 驱动已接管
-dmesg | grep -i xone | tail
+lsmod | grep -E 'xone|xpadneo'
+ls /sys/class/xone/ 2>/dev/null || ls /sys/bus/usb/drivers/xone-dongle/ 2>/dev/null
+sudo dmesg | grep -iE 'xone|045e' | tail -20
 ```
+
+> 不同 xone 版本路径不同:可能在 `/sys/class/xone/`(`dongle0`),也可能在 `/sys/bus/usb/drivers/xone-dongle/`。`lsusb` 能看到设备但两处都没有,查 `sudo dmesg` 的固件加载错误(见 [Xbox直通](Xbox直通.md) §3)。
 
 配对:按住适配器侧面的圆键至闪烁 → 按住手柄**顶部 USB 口旁的小圆钮**(不是 logo 键)至闪烁 → 等待灯常亮。
 
@@ -641,7 +645,7 @@ ls -ld /var/mnt/games /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/st
 游戏模式下 Steam 大屏 UI 可能隐藏"手动浏览路径"入口,添加库在桌面模式完成:
 
 - Steam 电源菜单 → 切换到桌面模式;或
-- `Ctrl+Alt+F3` 进 TTY → `sudo steamos-session-select desktop`
+- `Ctrl+Alt+F3` 进 TTY → `sudo steamos-session-select plasma`
 
 桌面画面走直通显卡(电视);noVNC 仍是黑屏,属正常。
 
@@ -687,7 +691,7 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 
 - 手柄可当键鼠:右摇杆移动、RT 左键、LT 右键、A 回车;Steam 设置 → 控制器 → 桌面配置
 - 必须用 noVNC 时:关机 → `bash attach-gpu.sh --vmid <vmid> detach` → 开机进桌面(std VGA)→ 加完库后再 `attach-all.sh` 恢复。这是旧版无电视场景的回退法,**不是常规步骤**
-- 旧文档里的 `startx` 不再是主方案;`steamos-session-select desktop` 即可
+- 旧文档里的 `startx` 不再是主方案;`steamos-session-select plasma` 即可
 
 ## 11. 收尾与日常
 
@@ -724,8 +728,8 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | 客机 `lspci` 看不到直通显卡 | 宿主 `qm config` 核对 `hostpci`;冷启动 VM |
 | `glxinfo` 显示 llvmpipe / 游戏卡顿 | 软件渲染:查对应驱动(`amdgpu`/`nvidia`)、`dmesg`、客机 `nomodeset`;更新后重启 |
 | Vulkan/OpenGL 初始化失败 | 确认 Mesa/RADV 生效;`vulkaninfo` 查看详情;更新 Bazzite |
-| 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select desktop` |
-| 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `/sys/class/xone/dongle0` → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
+| 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select plasma` |
+| 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `lsmod`/`sudo dmesg` 确认 xone 绑定 → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
 | 游戏盘不显示 | 宿主 `qm config` 看 `scsiN`;客机 `lsblk`;重跑 `bazzite-init.sh`(已幂等,`--skip-format`) |
 | init 拒绝挂载点 | `--mount` 不能含空白/`#`/关键路径;先 `realpath` 看实际路径;`$MOUNT` 被旧盘占用先 `umount` |
 | init 检测到多个桌面用户 | 加 `--user <名称>`;`sudo -i` 下尤其要注意 |
@@ -772,7 +776,7 @@ sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘>
 findmnt /var/mnt/games
 ls -ld /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
 systemctl --user status gamescope-session-plus@steam.service
-ls /sys/class/xone/
+ls /sys/class/xone/ 2>/dev/null || ls /sys/bus/usb/drivers/xone-dongle/
 
 # 仅 Flatpak Steam(桌面用户,勿 sudo)
 flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
