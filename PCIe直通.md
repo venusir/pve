@@ -1,0 +1,186 @@
+# PVE PCIe 直通通用指南(显卡 / 整盘 / SATA 控制器)
+
+> 通用性:与客户机系统无关(Windows / Linux 发行版均适用)
+> **脚本化**:显卡挂载/回退用 [scripts/attach-gpu.sh](scripts/attach-gpu.sh)(attach|detach;`--yes`/`--expect-name`,自动检测 vfio 显示设备与 `.1` 音频,保留 `romfile=` 等旧选项,detach 按 PCI 地址且设备缺失可回退);整盘挂载/移除用 [scripts/attach-disk.sh](scripts/attach-disk.sh)(attach|detach;`--yes`/`--expect-name`,自动把 `/dev/sdX` 解析为 by-id,`--dry-run` 不提问,挂载/holder/系统盘守卫;设备缺失可 `--scsi-index` detach)
+> 实测环境:PVE 9.2 + RX 6650 XT(03:00.0 显卡 + 03:00.1 音频);WD 1TB 机械盘整盘直通
+> 关联:USB 设备直通见 [Xbox直通.md](Xbox直通.md)
+
+---
+
+## 一、显卡直通
+
+### 1.1 原理与前提
+
+- 显卡通过 **VFIO** 从宿主剥离、整体交给虚拟机独占
+- 虚拟机必须 **q35 机型**(PCIe 直通必需),Windows 11 另需 OVMF(UEFI)+ TPM(见 Windows 部署指南)
+- `x-vga=1` + 显示置 none 时,显卡成为虚拟机唯一显示输出,画面走物理接口(HDMI/DP)
+
+### 1.2 宿主机一次性准备
+
+```bash
+# 1) BIOS:开启 VT-d、Above 4G Decoding(8GB+ 显存卡必需);可选 ErP
+
+# 2) 内核参数(/etc/default/grub → update-grub → 重启)
+#    GRUB_CMDLINE_LINUX_DEFAULT 追加:
+#    intel_iommu=on iommu=pt initcall_blacklists=sysfb_init nomodeset  (Intel 示例)
+
+# 3) 查设备实际 ID(以实测为准,别抄示例)
+lspci -nn | grep -iE 'VGA|Audio'
+
+# 4) VFIO 绑定(显卡 ID + 音频 ID 一起)
+echo "options vfio-pci ids=1002:73ef,1002:ab28" > /etc/modprobe.d/vfio.conf
+echo -e "vfio\nvfio_iommu_type1\nvfio_pci" >> /etc/modules
+update-initramfs -u -k all && reboot
+
+# 5) 验证
+dmesg | grep -i -e DMAR -e IOMMU | head -3      # IOMMU enabled
+ls /sys/kernel/iommu_groups/ | wc -l
+lspci -nnk -s 03:00.0                             # Kernel driver in use: vfio-pci
+```
+
+### 1.3 IOMMU 分组核对
+
+```bash
+ls -l /sys/kernel/iommu_groups/*/devices/ | grep '03:00'
+```
+
+- **同组设备必须整体直通**(否则无法启动或设备异常)
+- 显卡 + 音频同卡常分属相邻独立组(如 10/11)——各自单设备时**可分别直通**,互不牵连
+- 组内混入宿主设备(网卡等)时需 `pcie_acs_override=downstream`(不推荐,先换插槽)
+
+### 1.4 挂载到虚拟机(关机状态)
+
+```bash
+# 显卡作为主显示(x-vga=1)直通
+qm set <vmid> -hostpci0 0000:03:00.0,pcie=1,x-vga=1
+# 同卡 HDMI/DP 音频功能单独一条
+qm set <vmid> -hostpci1 0000:03:00.1,pcie=1
+# 画面完全交给直通卡
+qm set <vmid> -vga none
+```
+
+GUI 等价:硬件 → 添加 → PCI 设备(勾选 PCI-Express / Primary GPU / All Functions)。**⚠️ GUI 编辑框没有「启用」勾选项**,禁用设备 = 移除/重新添加。
+
+### 1.5 客机内驱动与点亮顺序
+
+- **推荐先装驱动再挂卡**:先用标准 VGA 完成系统与驱动安装 → 关机挂卡 → 首次点亮成功率最高
+- Windows:装厂商驱动(AMD Adrenalin 等);Linux:amdgpu/nvidia 内核自带
+- 挂卡后 **PVE 控制台(noVNC)黑屏 = 正常**,画面在物理输出上
+
+### 1.6 回退维护法(需要 noVNC/虚拟显示时)
+
+```bash
+# 回退(等效"临时禁用显卡")
+qm stop <vmid> && qm set <vmid> -delete hostpci0 && qm set <vmid> -vga std && qm start <vmid>
+# 恢复
+qm stop <vmid> && qm set <vmid> -hostpci0 0000:03:00.0,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+```
+
+仅摘显卡保留音频时,QEMU 报 `Cannot reset device ... depends on group N` 警告——**无害,忽略**(复位依赖同卡另一功能,不阻塞运行)。
+
+### 1.7 排错速查
+
+| 现象 | 处理 |
+| --- | --- |
+| 直通后无画面 | 线插在直通卡物理口(非核显口);电视/显示器输入源;先装驱动再挂卡(§1.5) |
+| 需要回控制台 | 回退法(§1.6) |
+| Windows 显卡 Code 43 | 驱动重装;宿主整机重启一次清复位状态;确认 Above 4G 已开 |
+| 二次启动报 vfio reset 失败 | 警告无害;设备异常时宿主重启 |
+| 核显/宿主显示异常 | 无头使用,参数中 nomodeset 保留即可 |
+| IOMMU 组混杂无法分离 | 换 PCIe 插槽优先;万不得已才试 acs 补丁 |
+
+### 1.8 命令速查
+
+```bash
+lspci -nnk | grep -A3 -iE 'VGA|Display'      # 确认 vfio-pci 接管
+qm config <vmid> | grep hostpci              # 确认挂载
+qm stop <vmid> && qm set <vmid> -hostpci0 <地址>,pcie=1,x-vga=1 && qm start <vmid>
+```
+
+---
+
+## 二、硬盘直通
+
+### 2.1 两种方式与选型
+
+| 方式 | 适用 | 注意 |
+| --- | --- | --- |
+| **整盘直通(推荐,常用)** | 数据盘/游戏库盘,宿主不再使用该盘 | 盘以块设备形式直接交给 VM,性能接近原生 |
+| SATA 控制器直通 | 盘挂独立控制器(PCIe 扩展卡/HBA)时 | 控制器**不能同时挂宿主系统盘**;一旦直通宿主即失去该控制器全部盘 |
+
+### 2.2 整盘直通步骤
+
+```bash
+# 1) 识别目标盘(按型号/容量核对,别选错)
+ls -l /dev/disk/by-id/ | grep -v -E 'part|nvme'
+lsblk
+
+# 2) 确认盘未被宿主使用(无挂载点、不在宿主存储里)
+lsblk -o NAME,MOUNTPOINTS /dev/disk/by-id/<盘>     # MOUNTPOINTS 应为空
+
+# 3) 挂给虚拟机(VM 关机状态)
+qm set <vmid> -scsi1 /dev/disk/by-id/ata-XXXX       # scsi1 = 第二个 SCSI 盘
+
+# 4) 验证
+qm config <vmid> | grep scsi1
+```
+
+- 用 **by-id 路径**而非 /dev/sdX(盘符会漂移)
+- scsiN 编号按序递增,不影响系统盘引导(boot 顺序不含它即可)
+
+### 2.3 SATA 控制器直通(备选)
+
+```bash
+lspci -nnk | grep -A3 -i 'SATA'        # 确认控制器地址
+qm set <vmid> -hostpci0 <控制器地址>,pcie=1
+```
+
+前提:该控制器只接数据盘、不接宿主系统/引导盘;直通后其下所有盘归 VM。
+
+### 2.4 客户机侧使用
+
+**Windows**:
+1. `Win+X` → 磁盘管理 → 新盘若"脱机"先右键**联机**;未初始化 → **初始化 GPT**
+2. 未分配空间 → 新建简单卷 → **NTFS** → 分配盘符
+3. 若磁盘管理里连盘都不显示 → VM 冷启动一次(重启无效的场合)
+
+**Linux**:
+```bash
+lsblk                    # 盘以 /dev/vdb 或 sdX 出现
+sudo mkfs.ext4 /dev/vdb  # 视需要格式化
+sudo mount /dev/vdb /mnt/data
+```
+
+### 2.5 ⚠️ 安全要点
+
+1. **数据清空发生在客户机内格式化那一步**——宿主侧操作全程不触碰数据
+2. **系统安装/重装时选盘认容量**:直通盘(无分区表)在 Windows 安装器里显示为"未分配",容量明显大于虚拟盘——**别把系统装上去**(区分:虚拟盘 128G vs 直通盘实际容量)
+3. 直通盘**宿主不要再挂载/使用**(双写风险)
+4. 需回收盘时:VM 关机 → `qm set <vmid> -delete scsi1` → 盘回到宿主可用
+
+### 2.6 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| 客户机看不到盘 | VM 冷启动(非重启);确认 scsi1 在 conf;确认盘未被宿主占用 |
+| Windows 显示"脱机" | 磁盘管理 → 右键 → 联机 |
+| Windows 显示未初始化 | GPT 初始化后新建卷(见 §2.4) |
+| 盘符每次变化 | 磁盘管理里固定盘符 |
+| 直通 NVMe/SSD 的 TRIM | 直通盘上 Windows 自动处理;整盘直通不影响 |
+
+### 2.7 命令速查
+
+```bash
+# 挂载 / 卸载直通盘
+qm set <vmid> -scsi1 /dev/disk/by-id/<盘>
+qm set <vmid> -delete scsi1
+
+# 控制器直通
+qm set <vmid> -hostpci0 <控制器地址>,pcie=1
+```
+
+## 关联文档
+
+- [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md) — 完整 Windows 部署流程
+- [Xbox直通.md](Xbox直通.md) — USB 设备直通通用指南
+- [Bazzite部署指南.md](Bazzite部署指南.md) — 直通后客户机内使用案例(Steam 额外存储 §10)

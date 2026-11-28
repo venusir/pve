@@ -2,7 +2,7 @@
 # =============================================================================
 # bazzite-deploy.sh —— PVE 一键创建 Bazzite Deck 虚拟机(建机阶段)
 #
-# 适用:Proxmox VE 8.x/9.x 宿主机;配合 Bazzite虚拟机部署/Bazzite部署指南.md
+# 适用:Proxmox VE 8.x/9.x 宿主机;配合 Bazzite部署指南.md
 #
 # 创建(Linux 客机,无 TPM/Secure Boot 需求):
 #   q35 + OVMF(UEFI,不预置 Secure Boot 密钥)+ host CPU + VirtIO SCSI

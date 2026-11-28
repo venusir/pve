@@ -4,7 +4,7 @@
 > 适用:Proxmox VE 8.x/9.x;**KVM 全虚拟化**(非 LXC——Bazzite 是完整桌面 OS,共享宿主内核的容器无法承载,显卡独占直通亦仅 KVM 支持)
 > 实测环境:i3-12100 + RX 6650 XT(03:00.0/03:00.1)+ Xbox 无线适配器(`045e:02fe`)+ WD 1TB 直通盘 + PVE 9.2
 > 版本:Bazzite **Deck 游戏版**(`bazzite-deck-stable-live-amd64.iso`,gamescope 手柄优先)
-> 关联:[README.md](README.md) · [显卡直通](../显卡直通.md) · [硬盘直通](../硬盘直通.md) · [Xbox直通](../Xbox直通.md)
+> 关联:[README.md](README.md) · [PCIe直通](PCIe直通.md) · [Xbox直通](Xbox直通.md)
 
 ```text
 下载镜像(§2)→ 校验与放置(§3)→ 宿主前置(§4)→ 建机(§5)
@@ -18,17 +18,15 @@
 
 - 目标:客厅/电视旁的 Bazzite 游戏虚拟机——6650 XT 直通出画面、Xbox 手柄无线游玩、WD 1TB 直通为 Steam 游戏库
 - **画面承载**:Bazzite 官方仅支持"物理显示器"或 **HDMI/DP 假负载**(虚拟显示驱动不受支持)。本方案以**电视物理直连**为主;若需电视关闭时串流,买一个 HDMI 假负载插在 6650 XT 上即可
-- 定位:**纯游戏机**。此前"Win11 兼顾影音"方案已放弃,沿革见 [Windows虚拟机部署/Windows10-11虚拟机部署指南.md](../Windows虚拟机部署/Windows10-11虚拟机部署指南.md) §11
-- 脚本分工(全部在 `PVE/scripts/`,ASCII raw URL,可在宿主机/客机直接 `curl`):
+- 定位:**纯游戏机**。此前"Win11 兼顾影音"方案已放弃,沿革见 [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md) §11
+- 脚本分工(仓库 `scripts/`,ASCII raw URL,可在宿主机/客机直接 `curl`):
 
 | 脚本 | 运行位置 | 作用 |
 | --- | --- | --- |
-| [bazzite-download.sh](../scripts/bazzite-download.sh) | PVE 宿主机 | 下载 ISO + 实时 SHA256 校验 + 断点续传 |
-| [bazzite-deploy.sh](../scripts/bazzite-deploy.sh) | PVE 宿主机 | 创建 Bazzite Deck VM(q35/OVMF/无 Secure Boot/ostype l26) |
-| [bazzite-init.sh](../scripts/bazzite-init.sh) | Bazzite 客机内 | 格式化/挂载直通盘、fstab、属主、sshd、Steam 权限 |
-| [attach-all.sh](../scripts/attach-all.sh) | PVE 宿主机 | 显卡/音频/USB/直通盘组合接入 + `vga none` + 自启 |
-
-> **⚠️** 旧版 `Steam硬盘库.md` 的内容已并入本文 §10;脚本已从本目录移到 `PVE/scripts/`,旧链接请改用新路径。
+| [bazzite-download.sh](scripts/bazzite-download.sh) | PVE 宿主机 | 下载 ISO + 实时 SHA256 校验 + 断点续传 |
+| [bazzite-deploy.sh](scripts/bazzite-deploy.sh) | PVE 宿主机 | 创建 Bazzite Deck VM(q35/OVMF/无 Secure Boot/ostype l26) |
+| [bazzite-init.sh](scripts/bazzite-init.sh) | Bazzite 客机内 | 格式化/挂载直通盘、fstab、属主、sshd、Steam 权限 |
+| [attach-all.sh](scripts/attach-all.sh) | PVE 宿主机 | 显卡/音频/USB/直通盘组合接入 + `vga none` + 自启 |
 
 ## 2. 下载镜像
 
@@ -112,7 +110,7 @@ ls -lh /var/lib/vz/template/iso/bazzite-deck-stable-live-amd64.iso
 
 ### 4.1 直通状态核对
 
-IOMMU/VFIO 的宿主配置沿用旧配置,不重复展开;异常时回查 [显卡直通](../显卡直通.md) §2。
+IOMMU/VFIO 的宿主配置沿用旧配置,不重复展开;异常时回查 [PCIe直通](PCIe直通.md) §1.2。
 
 ```bash
 # 显卡应已被 vfio-pci 接管
@@ -311,7 +309,7 @@ ssh <用户>@<VM-IP>
 systemctl --user status gamescope-session-plus@steam.service   # active 即正常
 ```
 
-无画面 → 先确认线/输入源 → 回退法排查(见 [显卡直通](../显卡直通.md) §6)。
+无画面 → 先确认线/输入源 → 回退法排查(见 [PCIe直通](PCIe直通.md) §1.6)。
 
 ### 9.2 在客机内找直通盘
 
@@ -370,7 +368,7 @@ sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scs
 ls /sys/class/xone/        # 出现 dongle0 = 驱动正常
 ```
 
-配对:适配器圆键 → 手柄**顶部小圆钮**(不是 logo 键)。异常时按 [Xbox直通](../Xbox直通.md) §3 Linux 链路排错;Bazzite 基于 Fedora,默认启用 SELinux,固件加载失败按该文 SELinux 小节处理。
+配对:适配器圆键 → 手柄**顶部小圆钮**(不是 logo 键)。异常时按 [Xbox直通](Xbox直通.md) §3 Linux 链路排错;Bazzite 基于 Fedora,默认启用 SELinux,固件加载失败按该文 SELinux 小节处理。
 
 ### 9.5 显示细节(可选)
 
@@ -446,7 +444,7 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 ## 11. 收尾与日常
 
 - **开机自启**:attach 已设 `startup order=1`(宿主开机自动启动本 VM)
-- **遥控开关机**:接入宿主侧 Flirc 方案 → 通用脚本 toggle,见 [Flirc遥控开关机](../Flirc遥控开关机.md)(VMID 按实际改)
+- **遥控开关机**:接入宿主侧 Flirc 方案 → 通用脚本 toggle,见 [Flirc遥控开关机](Flirc遥控开关机.md)(VMID 按实际改)
 - **日常管理**:SSH 为主;游戏/画面操作在电视上(手柄)进行
 - **关机**:日常用 `qm shutdown <vmid>`;改直通配置前用 `qm stop <vmid>` 冷停
 - **串流**:Sunshine/Moonlight 需电视开着或插假负载
@@ -472,11 +470,11 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | 设备已拔掉但要去掉直通行 | 用 conf 中原始 by-id 路径 detach,或 `attach-disk.sh --scsi-index N detach`;拒绝删除系统盘卷 |
 | 给 `/dev/sdX` 报不稳定路径 | 改用 `/dev/disk/by-id/...`;确需 sdX 时加 `--allow-unstable-devpath` |
 | GPU 已有 romfile 被保留/要去掉 | 默认保留;要清空用 `--replace-pci-options` |
-| 音频未 vfio | 按 [显卡直通](../显卡直通.md) §2 让 GPU 与音频功能都绑定 `vfio-pci` |
-| noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([显卡直通](../显卡直通.md) §6) |
+| 音频未 vfio | 按 [PCIe直通](PCIe直通.md) §1.2 让 GPU 与音频功能都绑定 `vfio-pci` |
+| noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([PCIe直通](PCIe直通.md) §1.6) |
 | 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志 |
 | 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select desktop` |
-| 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `/sys/class/xone/dongle0` → [Xbox直通](../Xbox直通.md);旧款试 `045e:02e6` |
+| 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `/sys/class/xone/dongle0` → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
 | 游戏盘不显示 | 宿主 `qm config` 看 `scsiN`;客机 `lsblk`;重跑 `bazzite-init.sh`(已幂等,`--skip-format`) |
 | init 拒绝挂载点 | `--mount` 不能含空白/`#`/关键路径;先 `realpath` 看实际路径;`$MOUNT` 被旧盘占用先 `umount` |
 | init 检测到多个桌面用户 | 加 `--user <名称>`;`sudo -i` 下尤其要注意 |
@@ -531,10 +529,10 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 
 ## 关联文档
 
-- [README.md](README.md) — 目录索引与快速开始
-- [显卡直通](../显卡直通.md) / [硬盘直通](../硬盘直通.md) / [Xbox直通](../Xbox直通.md) — PVE 通用直通指南
-- [Flirc遥控开关机](../Flirc遥控开关机.md) — 遥控开关 VM
-- [Windows虚拟机部署/Windows10-11虚拟机部署指南.md](../Windows虚拟机部署/Windows10-11虚拟机部署指南.md) — 另一客机系统参考(方案沿革 §11)
+- [README.md](README.md) — 仓库索引与快速入口
+- [PCIe直通](PCIe直通.md) / [Xbox直通](Xbox直通.md) — PVE 通用直通指南
+- [Flirc遥控开关机](Flirc遥控开关机.md) — 遥控开关 VM
+- [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md) — 另一客机系统参考(方案沿革 §11)
 
 ## 参考来源
 

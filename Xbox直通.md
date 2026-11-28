@@ -3,7 +3,7 @@
 > 通用性:USB 直通姿势适用于任意 USB 设备;Xbox 无线适配器(`045e:02fe`)为完整案例
 > **脚本化**:挂载/移除可用 [scripts/attach-usb.sh](scripts/attach-usb.sh)(--vidpid,attach|detach;`--yes`/`--expect-name`,默认 `usb3=0`,`--usb3` 显式 `usb3=1` 且可更新已直通行,重复接入幂等)
 > 实测环境:PVE 9.2;Xbox 无线适配器 + Series X|S 手柄;Windows 与 Linux(Bazzite)双客户机经验
-> 关联:显卡直通见 [显卡直通.md](显卡直通.md),硬盘直通见 [硬盘直通.md](硬盘直通.md)
+> 关联:PCIe 直通见 [PCIe直通.md](PCIe直通.md)
 
 ---
 
@@ -165,6 +165,6 @@ LED 快闪后按住手柄顶部配对键即可连接。
 
 ## 6. 关联文档
 
-- [Windows虚拟机部署/Windows10-11虚拟机部署指南.md](Windows虚拟机部署/Windows10-11虚拟机部署指南.md) — 完整 Windows 部署流程
-- [显卡直通.md](显卡直通.md) / [硬盘直通.md](硬盘直通.md)
-- [Bazzite虚拟机部署/Bazzite部署指南.md](Bazzite虚拟机部署/Bazzite部署指南.md) — Linux 客户机直通盘使用案例(Steam 额外存储 §10)
+- [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md) — 完整 Windows 部署流程
+- [PCIe直通.md](PCIe直通.md) — 显卡与整盘/控制器直通
+- [Bazzite部署指南.md](Bazzite部署指南.md) — Linux 客户机直通盘使用案例(Steam 额外存储 §10)

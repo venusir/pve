@@ -5,7 +5,7 @@
 # attach: 按 VID:PID 挂载到空闲 usbN 口
 #         默认写 usb3=0;--usb3 显式写 usb3=1;已直通时显式 --usb3 会更新现有行
 # detach: 移除指定 VID:PID 的所有直通行(设备缺失也可用)
-# 通用 USB 直通细节见 PVE/Xbox直通.md
+# 通用 USB 直通细节见 Xbox直通.md
 #
 # 用法:
 #   ./attach-usb.sh --vmid 200 --vidpid 045e:02fe

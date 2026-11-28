@@ -5,7 +5,7 @@
 # attach: 自动检测 vfio-pci 接管的显示设备 + 同总线音频;写入空闲 hostpciN
 #         保留已有行里的 romfile= 等未知选项(除非 --replace-pci-options)
 # detach: 按 PCI 地址移除直通行(设备缺失时可用 conf 中 x-vga=1 回退)
-# 通用直通细节与排错见 PVE/显卡直通.md
+# 通用直通细节与排错见 PCIe直通.md
 #
 # 用法:
 #   ./attach-gpu.sh --vmid 200 attach
@@ -138,7 +138,7 @@ detect_audio_by_id() {
 resolve_gpu() {
     local -a found=()
     if [[ -n "$GPU_ADDR" ]]; then
-        is_vfio "$GPU_ADDR" || die "显卡 $GPU_ADDR 未被 vfio-pci 接管,请先配置(见 显卡直通.md 第 2 节)"
+        is_vfio "$GPU_ADDR" || die "显卡 $GPU_ADDR 未被 vfio-pci 接管,请先配置(见 PCIe直通.md §1.2)"
         return 0
     fi
     mapfile -t found < <(detect_gpus)
@@ -165,7 +165,7 @@ resolve_audio() {
             AUDIO_ADDR="$candidate"
             return 0
         fi
-        die "音频 $candidate 未被 vfio-pci 接管(见 显卡直通.md 第 2 节)"
+        die "音频 $candidate 未被 vfio-pci 接管(见 PCIe直通.md §1.2)"
     fi
     mapfile -t found < <(detect_audio_by_id)
     if [[ ${#found[@]} -eq 1 ]]; then

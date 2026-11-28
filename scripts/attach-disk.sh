@@ -8,7 +8,7 @@
 # detach: 移除指定盘的直通行(不触碰数据);设备不存在时可按 conf 字面值
 #         或 --scsi-index 删除(仅 /dev/... 直通行,拒绝系统盘卷)
 # 安全守卫:拒绝分区、已挂载、swap、LVM/RAID/加密/ZFS/bcache 及宿主系统盘
-# 通用直通细节见 PVE/硬盘直通.md;客户机内格式化/挂载另行处理
+# 通用直通细节见 PCIe直通.md;客户机内格式化/挂载另行处理
 #
 # 用法:
 #   ./attach-disk.sh --vmid 200 --disk /dev/disk/by-id/ata-XXXX

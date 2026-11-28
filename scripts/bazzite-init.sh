@@ -3,7 +3,7 @@
 # bazzite-init.sh —— Bazzite 客机内一键初始化(直通游戏盘 + sshd + Steam 权限)
 #
 # 适用:Bazzite(Deck/Desktop 均可),以 sudo 在 Bazzite 客机内执行
-# 配合 PVE/Bazzite虚拟机部署/Bazzite部署指南.md 第 9-10 节使用
+# 配合 Bazzite部署指南.md 第 9-10 节使用
 #
 # ⚠️ 客机设备名与宿主机不同:不要照抄宿主 /dev/disk/by-id/ata-WDC...
 #    先执行:lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
