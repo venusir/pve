@@ -71,6 +71,10 @@ log() { echo "[步骤] $*"; }
 info() { echo "[信息] $*"; }
 warn() { echo "[警告] $*" >&2; }
 
+# sshd 可能以 service 或 socket 形式提供;当前 SSH 会话本身也说明它可用
+sshd_present() { systemctl list-unit-files 2>/dev/null | grep -Eq '^sshd(@)?\.(service|socket)'; }
+sshd_active() { systemctl is-active --quiet sshd.service 2>/dev/null || systemctl is-active --quiet sshd.socket 2>/dev/null; }
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --disk)         [[ $# -ge 2 ]] || die "--disk 需要参数值"; DISK="$2"; shift 2 ;;
@@ -356,16 +360,23 @@ echo "  挂载点    : $MOUNT(realpath 规范化;fstab 标记块,UUID 持久化)
 echo "  属主      : ${TARGET_USER:-<跳过>}${TARGET_GROUP:+:$TARGET_GROUP}"
 echo "  SteamLibrary: $MOUNT/SteamLibrary"
 echo "  fstab     : $([ $MANAGED -eq 1 ] && echo '已有托管块,将原子重写' || echo '将新增托管块')"
-echo "  sshd      : $(systemctl list-unit-files 2>/dev/null | grep -q '^sshd.service' && echo '启用' || echo '未安装(给出安装顺序)')"
+echo "  sshd      : $(sshd_present && echo '已安装(按需启用)' || echo '未安装(给出安装顺序)')"
 echo "  Steam     : $(command -v steam >/dev/null 2>&1 && echo '原生' || echo '未检测到原生')"
 echo "============================================================"
 
 [[ $DRY_RUN -eq 1 ]] && { info "dry-run:仅展示计划,未做任何修改。"; exit 0; }
 
 # ---- sshd 尽早启用(非破坏性)------------------------------------------------
-if systemctl list-unit-files 2>/dev/null | grep -q '^sshd.service'; then
-    log "启用 sshd"
-    systemctl enable --now sshd || warn "sshd 启用失败,请检查 systemctl status sshd"
+if sshd_active || [[ -n "${SSH_CONNECTION:-}" ]]; then
+    log "sshd 已在运行(当前为 SSH 会话),跳过启用"
+elif sshd_present; then
+    if systemctl list-unit-files 2>/dev/null | grep -q '^sshd.service'; then
+        log "启用 sshd"
+        systemctl enable --now sshd || { warn "sshd 启用失败,尝试 sshd.socket"; systemctl enable --now sshd.socket || warn "sshd 启用失败,请检查 systemctl status sshd"; }
+    elif systemctl list-unit-files 2>/dev/null | grep -q '^sshd.socket'; then
+        log "启用 sshd.socket"
+        systemctl enable --now sshd.socket || warn "sshd.socket 启用失败,请检查 systemctl status sshd.socket"
+    fi
 else
     echo "[提示] 镜像未含 openssh-server。正确顺序:" >&2
     echo "       1) sudo rpm-ostree install openssh-server" >&2
