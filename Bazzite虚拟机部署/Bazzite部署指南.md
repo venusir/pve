@@ -1,12 +1,15 @@
-# PVE 部署 Bazzite Deck 游戏虚拟机指南
+# PVE 部署 Bazzite Deck 游戏虚拟机(显卡/硬盘/手柄直通)
 
-> 适用:PVE 8.x/9.x;**KVM 全虚拟化**(非 LXC——Bazzite 是完整桌面 OS,共享宿主内核的容器无法承载,显卡独占直通亦仅 KVM 支持)
+> 存档日期:2026-11-28(三阶段脚本重构版;原 Bazzite 游戏机 2026-06 部署、2026-09 退役)
+> 适用:Proxmox VE 8.x/9.x;**KVM 全虚拟化**(非 LXC——Bazzite 是完整桌面 OS,共享宿主内核的容器无法承载,显卡独占直通亦仅 KVM 支持)
 > 实测环境:i3-12100 + RX 6650 XT(03:00.0/03:00.1)+ Xbox 无线适配器(`045e:02fe`)+ WD 1TB 直通盘 + PVE 9.2
 > 版本:Bazzite **Deck 游戏版**(`bazzite-deck-stable-live-amd64.iso`,gamescope 手柄优先)
+> 关联:[README.md](README.md) · [显卡直通](../显卡直通.md) · [硬盘直通](../硬盘直通.md) · [Xbox直通](../Xbox直通.md)
 
-```
-前置核对(§2)→ 建机(§3,脚本)→ noVNC 安装(§4)→ sshd 与基础配置(§5)
-  → attach 接入直通(§6,复用现成脚本)→ 点亮与系统配置(§7,客机内脚本)→ 收尾(§8)
+```text
+下载镜像(§2)→ 校验与放置(§3)→ 宿主前置(§4)→ 建机(§5)
+  → noVNC 安装(§6)→ 首启/SSH(§7)→ 直通接入(§8)
+  → 客机初始化(§9)→ Steam 额外存储(§10)→ 日常/排错(§11-§13)
 ```
 
 ---
@@ -14,86 +17,261 @@
 ## 1. 方案说明
 
 - 目标:客厅/电视旁的 Bazzite 游戏虚拟机——6650 XT 直通出画面、Xbox 手柄无线游玩、WD 1TB 直通为 Steam 游戏库
-- **画面承载**:Bazzite 官方仅支持"物理显示器"或 **HDMI/DP 假负载**(虚拟显示驱动不受支持)。本方案以**电视物理直连**为主;若需电视关闭时串流等场景,买一个 HDMI 假负载插在 6650 XT 上即可
+- **画面承载**:Bazzite 官方仅支持"物理显示器"或 **HDMI/DP 假负载**(虚拟显示驱动不受支持)。本方案以**电视物理直连**为主;若需电视关闭时串流,买一个 HDMI 假负载插在 6650 XT 上即可
+- 定位:**纯游戏机**。此前"Win11 兼顾影音"方案已放弃,沿革见 [Windows虚拟机部署/Windows10-11虚拟机部署指南.md](../Windows虚拟机部署/Windows10-11虚拟机部署指南.md) §11
+- 脚本分工(全部在 `PVE/scripts/`,ASCII raw URL,可在宿主机/客机直接 `curl`):
 
-## 2. 前置准备
+| 脚本 | 运行位置 | 作用 |
+| --- | --- | --- |
+| [bazzite-download.sh](../scripts/bazzite-download.sh) | PVE 宿主机 | 下载 ISO + 实时 SHA256 校验 + 断点续传 |
+| [bazzite-deploy.sh](../scripts/bazzite-deploy.sh) | PVE 宿主机 | 创建 Bazzite Deck VM(q35/OVMF/无 Secure Boot/ostype l26) |
+| [bazzite-init.sh](../scripts/bazzite-init.sh) | Bazzite 客机内 | 格式化/挂载直通盘、fstab、属主、sshd、Steam 权限 |
+| [attach-all.sh](../scripts/attach-all.sh) | PVE 宿主机 | 显卡/音频/USB/直通盘组合接入 + `vga none` + 自启 |
 
-### 2.1 镜像
+> **⚠️** 旧版 `Steam硬盘库.md` 的内容已并入本文 §10;脚本已从本目录移到 `PVE/scripts/`,旧链接请改用新路径。
 
-1. 下载 Bazzite Deck 镜像:<https://bazzite.gg> → Images → **Deck Edition** → amd64(文件 `bazzite-deck-stable-live-amd64.iso`,约 9GB)
-2. 上传(大文件 scp,勿用浏览器):
-   ```powershell
-   scp .\bazzite-deck-stable-live-amd64.iso root@<PVE-IP>:/var/lib/vz/template/iso/
-   ```
+## 2. 下载镜像
 
-### 2.2 宿主直通状态核对
+### 2.1 在 PVE 宿主机直接下载(推荐)
 
 ```bash
-lspci -nnk | grep -A3 -iE 'VGA.*Advanced Micro Devices'   # 03:00.0 → vfio-pci
-lsusb | grep -i 045e                                      # Xbox 适配器在位
-ls -l /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*          # WD 1TB by-id
+mkdir -p /root/scripts && cd /root/scripts
+curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
+  -o bazzite-download.sh.tmp \
+  "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-download.sh" \
+  && bash -n bazzite-download.sh.tmp \
+  && mv -f bazzite-download.sh.tmp bazzite-download.sh \
+  && chmod +x bazzite-download.sh
+
+bash bazzite-download.sh --dry-run    # 看 URL/校验源/活动存储/空间
+bash bazzite-download.sh              # 输 Y 开始下载
 ```
 
-**设备空闲确认**:6650 XT / 适配器 / WD 盘当前不能被其他 VM 引用——若占用,先停用对应 VM 并移除其直通行(通用做法:在该 VM conf 中 `qm set <vmid> -delete hostpci0`、`-delete usb0`、`-delete scsi1` 等;具体被谁占用由你自己处理)。宿主 mt76 黑名单与 VFIO 直通配置需已就位;已配置过则无需重做(异常时回查 [显卡直通](../显卡直通.md) 第 2 节)。
+默认源(2026-11-28 验证可访问):
 
-### 2.3 前置脚本
+- ISO:`https://download.bazzite.gg/bazzite-deck-stable-live-amd64.iso`(约 9.2GB,支持 Range)
+- 校验:`<ISO-URL>-CHECKSUM`(单行 `<sha256>  <文件名>`;脚本运行时现取,**不硬编码**;stable 更新后哈希会变)
+
+脚本行为:
+
+- 只使用**活动且已启用**的 ISO 存储(`pvesm status --content iso --enabled 1`,NFS/CIFS 还要求已挂载);多存储时:目标已存在于唯一存储就用它,否则只有一个活动存储才自动选,多个则要求 `--iso-store`
+- 下载到 `.part`,中断后重跑自动续传;**SHA256 是唯一接受标准**,HEAD 的 Content-Length 只用于空间/进度,不会因大小不符删除校验正确的分片
+- 目标已存在且校验通过 → 直接跳过;**`--force` 现在总是重新下载**(旧文件保留到新文件通过校验)
+- 成功后写 `<iso>.sha256` sidecar;建机自动按 sidecar 校验
+- 服务器不支持 Range/出现 416 时不会无限重试:保留分片并按 SHA 判断,失败时用 `--force` 从头下载
+- 常用参数:`--iso-store NAME`、`--dest DIR`、`--checksum-file PATH`(离线校验,必须包含匹配文件名的那一行)、`--verify-only --file PATH`、`--force`、`--yes`、`--dry-run`
+- `--dest` 适合自定义目录;若它不是活动 ISO 存储的 `template/iso`,脚本会警告——建机脚本不会自动找到,建议优先用默认存储或 `--iso-store`
+
+### 2.2 手动下载 / 本地上传
+
+浏览器打开 <https://bazzite.gg> → 选择 **Deck/Handheld** 版本 → 下载 `bazzite-deck-stable-live-amd64.iso`。站点选择器(Device/GPU/Generation/Desktop)会调整,认准文件名即可。
+
+也可以直接按直链下载并校验:
 
 ```bash
-cd /root
-curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/Bazzite%E8%99%9A%E6%8B%9F%E6%9C%BA%E9%83%A8%E7%BD%B2/bazzite-deploy.sh"
-curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/Bazzite%E8%99%9A%E6%8B%9F%E6%9C%BA%E9%83%A8%E7%BD%B2/bazzite-init.sh"
+curl -fL -C - --retry 5 --retry-delay 5 --retry-all-errors --retry-connrefused \
+  --connect-timeout 15 --speed-time 60 --speed-limit 1024 \
+  -o bazzite-deck-stable-live-amd64.iso \
+  "https://download.bazzite.gg/bazzite-deck-stable-live-amd64.iso"
+curl -fsSLO --retry 3 --connect-timeout 15 \
+  "https://download.bazzite.gg/bazzite-deck-stable-live-amd64.iso-CHECKSUM"
+sha256sum -c bazzite-deck-stable-live-amd64.iso-CHECKSUM
 ```
 
-## 3. 建机(一键脚本)
+上传到 PVE(大文件用 scp,勿用浏览器):
+
+```powershell
+scp .\bazzite-deck-stable-live-amd64.iso root@<PVE-IP>:/var/lib/vz/template/iso/
+```
+
+上传后在**宿主机**校验(推荐,会顺带生成 sidecar):
 
 ```bash
-bash bazzite-deploy.sh --dry-run    # 核对:ISO/存储/VMID(默认 100,被占自动顺延)
+bash /root/scripts/bazzite-download.sh --verify-only \
+  --file /var/lib/vz/template/iso/bazzite-deck-stable-live-amd64.iso
+```
+
+> 若 ISO 存储不是默认 `local`,改用该存储的 `template/iso` 目录,建机时加 `--iso-store <名称>`。
+
+## 3. 校验与放置
+
+下载脚本会自动完成放置;手动上传时确认:
+
+```bash
+pvesm status --content iso --enabled 1
+ls -lh /var/lib/vz/template/iso/bazzite-deck-stable-live-amd64.iso
+```
+
+- 建机脚本搜索**所有活动 ISO 存储**中的 `*azzite*.iso`;多候选时**交互选择**(精确 Deck 名只标 `[推荐]`,不静默优先),非 TTY/`--dry-run` 必须 `--iso`
+- 先用 `bash bazzite-deploy.sh --list-isos` 查看候选(TSV:索引/绝对路径/大小/mtime/存储名)
+- 建机自动校验 sidecar(若存在)+ `blkid -p` 的 ISO9660/UDF 魔数;无 sidecar 会警告,手动上传请先 `--verify-only`
+- ISO 小于 1GiB 拒绝;小于 8.5GiB 警告可能不完整(8.3GiB 截断会告警,但最终以 SHA 为准)
+- 下载新 stable **不会删除旧 ISO**;建机会列出全部候选,选新文件或手动移走旧文件
+
+## 4. 宿主前置
+
+### 4.1 直通状态核对
+
+IOMMU/VFIO 的宿主配置沿用旧配置,不重复展开;异常时回查 [显卡直通](../显卡直通.md) §2。
+
+```bash
+# 显卡应已被 vfio-pci 接管
+lspci -nnk -s 03:00.0 | grep -A3
+lspci -nnk -s 03:00.1 | grep -A3
+
+# Xbox 适配器在位(旧款 VID:PID 可能是 045e:02e6)
+lsusb | grep -i 045e
+
+# WD 1TB 的 by-id 与宿主挂载状态
+ls -l /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
+findmnt /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_*
+```
+
+**设备不能被其他 VM 占用**。快速扫描所有 VM 配置:
+
+```bash
+grep -nE 'hostpci|usb[0-9]+:|scsi[0-9]+: /dev/(disk/by-id|sd|vd|nvme)' \
+  /etc/pve/qemu-server/*.conf /etc/pve/nodes/*/qemu-server/*.conf 2>/dev/null
+```
+
+若被占用:先停用对应 VM,再用 `qm set <vmid> -delete hostpci0` / `-delete usb0` / `-delete scsi1` 移除,或使用 `scripts/attach-*.sh ... detach`。设备具体被谁占用由读者自行判断。
+
+接入脚本也会在改动前扫描其他 VM 的配置;发现同一 GPU/音频、USB VID:PID 或直通盘已被其他 VM 引用时会直接拒绝。
+
+### 4.2 拉取脚本
+
+```bash
+mkdir -p /root/scripts && cd /root/scripts
+for s in bazzite-download bazzite-deploy bazzite-init attach-gpu attach-usb attach-disk attach-all; do
+  curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
+    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/$s.sh" \
+    || { echo "下载失败: $s"; break; }
+  bash -n "$s.sh.tmp" || { echo "脚本语法错误: $s"; break; }
+  mv -f "$s.sh.tmp" "$s.sh"
+done
+chmod +x *.sh
+```
+
+`bazzite-init.sh` 是客机内脚本;§7 会在客机内重新获取,也可从宿主 `/root/scripts/` scp 过去。
+
+## 5. 建机
+
+```bash
+cd /root/scripts
+bash bazzite-deploy.sh --list-isos  # 可选:先看活动存储里的候选(TSV)
+bash bazzite-deploy.sh --dry-run    # 核对 ISO/存储/VMID/资源
 bash bazzite-deploy.sh              # 输 Y 创建
 ```
 
-创建内容:q35 + OVMF(UEFI,不预置 Secure Boot 密钥)+ host CPU 4 核 + 16G + 128G VirtIO SCSI(IO Thread)+ VirtIO 网卡 + ISO 光驱;**不挂直通设备、不用 TPM**(Linux 客机无此需求)。
+创建内容:q35 + OVMF(UEFI,不预置 Secure Boot 密钥)+ host CPU 4 核 + 16G + 128G VirtIO SCSI(IO Thread)+ VirtIO 网卡 + ISO 光驱 + `ostype l26` + QEMU agent;**不挂直通设备、不用 TPM**。
 
-GUI 手动对照关键项:Machine=q35、BIOS=OVMF(UEFI)、磁盘 VirtIO SCSI、CPU host、ISO 挂载;**Secure Boot 不勾**。参数:`--vmid/--name/--memory/--cores/--disk-size/--iso/--storage/--debug`。
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--vmid N` | 100(占用自动顺延 100-300) | 显式冲突时拒绝创建;检查 VM/LXC/集群 conf |
+| `--name NAME` | `bazzite` | 同名 VM 已存在时拒绝(扫描 `/etc/pve`) |
+| `--memory MB` | 16384 | 4096-1048576;不得超过宿主物理内存,>75% 警告 |
+| `--cores N` | 4 | 超过宿主逻辑核警告 |
+| `--disk-size G` | 128 | 最低 64 |
+| `--iso FILE` | 自动 | 活动 ISO 存储 `template/iso` 的直接子文件;多候选时交互选择 |
+| `--storage NAME` | 自动 | 活动 VM 磁盘存储(lvmthin → zfspool → btrfs → dir) |
+| `--iso-store NAME` | 自动 | 限定 ISO 搜索/放置的存储 |
+| `--bridge NAME` | 自动 | 优先 `vmbr0`;多 bridge 且无 vmbr0 时必须指定 |
+| `--list-isos` | — | 只列活动存储中的 Bazzite 候选(TSV)并退出 |
+| `--dry-run` / `--debug` | 关 | 只读预演(不哈希 9GB)/ `set -x` |
 
-## 4. noVNC 安装
+> 多个 Bazzite ISO 时,脚本会列出大小/时间并让你输入编号;非 TTY 或 `--dry-run` 下必须用 `--iso`。精确 Deck 文件名只标 `[推荐]`,不会静默优先。ISO 校验:有 sidecar 则比对 SHA,另查 `blkid -p` 的 ISO9660/UDF 魔数。
 
-1. Web UI → 控制台(noVNC)→ 启动
-2. Anaconda 安装器 → 选磁盘时认准 **128G 虚拟盘**(WD 直通盘此时还没挂,无需担心)→ 创建用户与密码 → 安装 → 重启
-3. 重启后**摘除安装 ISO**(防再进安装器):`qm set <vmid> -delete ide2 && qm set <vmid> -boot order=scsi0`
+> GUI 手动对照:Machine=q35、BIOS=OVMF(UEFI)、磁盘 VirtIO SCSI、CPU host、ISO 挂载;**Secure Boot 不勾**。建议直接用脚本,避免漏项。
 
-## 5. 首启与远程管理(先不开显卡直通!)
+## 6. noVNC 安装
 
-首启默认进 gamescope 游戏模式;noVNC 分辨率低属正常。基础配置建议在游戏模式先做,操作不了就切 TTY/桌面:
+1. `qm start <vmid>`,Web UI → 该 VM → 控制台(noVNC)
+2. 安装器(Anaconda 界面,以实际镜像为准)→ 选磁盘时认准 **128G 虚拟盘**(WD 直通盘此时还没挂,无需担心)→ 创建用户与密码 → 安装 → 重启
+3. **先关机再摘除安装 ISO**(运行中删除光驱可能失败):
 
 ```bash
-# 切 TTY(游戏模式卡住/黑屏时):Ctrl+Alt+F3 → 用安装时创建的用户登录
+qm shutdown <vmid>          # 或 qm stop <vmid>
+qm set <vmid> -delete ide2
+qm set <vmid> -boot order=scsi0
+qm start <vmid>
+```
+
+## 7. 首启与 SSH
+
+首启默认进 gamescope 游戏模式;noVNC 分辨率低属正常。若黑屏/卡住:
+
+```bash
+# 切 TTY:Ctrl+Alt+F3,用安装时创建的用户登录
 sudo steamos-session-select desktop    # 需要桌面模式时
 ```
 
-1. **确认网络**;可选更新 `rpm-ostree update`(或 `ujust update`)
-2. **启用 sshd(此后全程 SSH 管理,不再碰控制台)**:
+1. **确认网络**:`ip a`;可选更新 `sudo ujust update`(或 `sudo rpm-ostree update`)
+2. **启用 sshd**:
    ```bash
    sudo systemctl enable --now sshd
    ```
-   若提示无该服务(部分镜像未含):`sudo rpm-ostree install openssh-server` → 重启 → 再启用
-3. 记下 IP(`ip a`);以后管理:SSH 登录即可,游戏画面只走电视
+   若提示无该服务(部分镜像未含):
+   ```bash
+   sudo rpm-ostree install openssh-server
+   sudo systemctl reboot
+   # 重启后
+   sudo systemctl enable --now sshd
+   ```
+3. 记下 IP;SSH 不通时检查 firewalld(`sudo firewall-cmd --list-all`,临时放行 `--add-service=ssh`)
+4. **在客机内获取初始化脚本**(脚本是 ASCII 路径,可直接 curl):
+   ```bash
+   curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-init.sh"
+   chmod +x bazzite-init.sh
+   ```
+   或从宿主机传:`scp /root/scripts/bazzite-init.sh <用户>@<VM-IP>:~/`
 
-## 6. 接入直通(关机状态,复用现成脚本)
+此后管理以 SSH 为主,游戏画面只走电视。
 
-物理准备:HDMI 插 6650 XT 物理口、适配器插宿主、电视开机记下输入源。
+## 8. 接入直通(关机状态)
+
+物理准备:HDMI/DP 插 6650 XT 物理口、Xbox 适配器插宿主、电视开机并记住输入源。
 
 ```bash
 qm stop <vmid>
-# 脚本获取(Scripts/ 家族,含 gpu/usb/disk 原语与 attach-all 组合)
-mkdir -p /root/scripts && cd /root/scripts
-for s in attach-gpu attach-usb attach-disk attach-all; do curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/$s.sh"; done
-bash /root/scripts/attach-all.sh --vmid <vmid> --dry-run    # 审:显卡/音频/usb0/盘/vga none/startup
-bash /root/scripts/attach-all.sh --vmid <vmid>              # 输 Y;交互选 WD 1TB
+cd /root/scripts
+
+# 先审计划(不应交互提问)
+bash attach-all.sh --vmid <vmid> \
+  --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_... --dry-run
+
+# 真实接入(只确认一次)
+bash attach-all.sh --vmid <vmid> \
+  --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_...
 ```
 
-> attach-all 组合执行:显卡+音频(x-vga=1)、显示 none、Xbox 适配器(--vidpid 省略时交互选择)、直通盘、自启——**客机无关**,Windows/Linux 通用。按需单挂某设备用原语脚本。
+组合脚本会:**先对每个启用组件做一次 `--dry-run` 预检** → 展示完整计划 → 只确认一次 → 备份 conf → 执行:
 
-**成功标志**(`qm config <vmid>`):
+- `attach-gpu.sh`:显卡 + 音频(自动检测 vfio-pci 显示设备与同总线 `.1` 音频,选空闲 `hostpciN`,默认 `x-vga=1`)
+- `attach-usb.sh`:Xbox 适配器(默认 VID:PID `045e:02fe`,`usb3=0`;已直通时显式 `--usb3` 会更新现有行)
+- `attach-disk.sh`:WD 1TB(自动选空闲 `scsiN`,整盘直通,不格式化;`/dev/sdX` 会解析为 by-id)
+- `qm set -vga none`、`qm set -startup order=1`
+
+**任一步取消/失败或最终校验失败,会自动恢复本次 conf 备份**(VM 必须 stopped);恢复失败会退出 4 并打印备份路径。预检失败不会做任何修改。
+
+常用参数:
+
+| 参数 | 说明 |
+| --- | --- |
+| `--disk PATH` | 直通盘;不给则交互选盘(`--yes` 时必须给) |
+| `--scsi-index N` | 指定直通盘的 scsi 索引(默认自动找空闲) |
+| `--gpu ADDR` / `--audio-addr ADDR` / `--audio-id ID` | 非默认硬件时指定;音频默认由 GPU 同总线 `.1` 推导 |
+| `--replace-pci-options` | 重设 hostpci 时丢弃 `romfile=` 等旧选项(默认保留) |
+| `--vidpid ID` | Xbox 适配器 VID:PID(旧款可能是 `045e:02e6`) |
+| `--usb3` | 显式 `usb3=1`;默认 `usb3=0` |
+| `--skip-gpu` / `--skip-usb` / `--skip-disk` | 跳过组件 |
+| `--no-xvga` | GPU 不作为主显示;此时不设 `vga none` |
+| `--no-startup` | 不设开机自启 |
+| `--allow-unstable-devpath` | 允许 `/dev/sdX` 写进 conf(默认必须解析到 by-id) |
+| `--expect-name NAME` | 校验 VM 名称;`--yes` 时必须给 |
+| `--yes` | 全流程无提示(自动化);必须同时给 `--expect-name`;磁盘组件启用时还必须给 `--disk` |
+| `--dry-run` | 只读预检 + 计划,不备份/不修改 |
+
+**成功标志**(`qm config <vmid>`,新 VM 通常为):
 
 ```text
 hostpci0: 03:00.0,pcie=1,x-vga=1
@@ -104,9 +282,23 @@ scsi1: /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_...
 startup: order=1
 ```
 
-## 7. 点亮与系统配置
+> 索引可能因已有设备顺延(如 `hostpci2`、`usb1`、`scsi2`),地址可能带 `0000:` 前缀,以实际 `qm config` 为准。手动硬改过 `romfile=` 等 hostpci 选项时,重跑默认保留;要清掉用 `--replace-pci-options`。
 
-### 7.1 点亮
+**回退**(逐项移除,不动数据;设备缺失也可执行):
+
+```bash
+bash attach-gpu.sh --vmid <vmid> detach
+bash attach-usb.sh --vmid <vmid> --vidpid 045e:02fe detach
+bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_... detach
+# 盘/显卡设备已拔掉、不知道原 by-id 时:
+bash attach-disk.sh --vmid <vmid> --scsi-index 1 detach   # 仅删除 /dev/... 直通行,拒绝系统盘卷
+qm set <vmid> -delete startup
+qm set <vmid> -vga std
+```
+
+## 9. 客机初始化
+
+### 9.1 点亮
 
 ```bash
 qm start <vmid>
@@ -119,95 +311,235 @@ ssh <用户>@<VM-IP>
 systemctl --user status gamescope-session-plus@steam.service   # active 即正常
 ```
 
-无画面 → 先确认线/输入源 → 回退法排查(命令见 [显卡直通](../显卡直通.md) §6);Bazzite 无显卡时进桌面/TTY 的方法见 §5。
+无画面 → 先确认线/输入源 → 回退法排查(见 [显卡直通](../显卡直通.md) §6)。
 
-### 7.2 游戏盘(WD 1TB)初始化 —— ⚠️ 数据清空点
+### 9.2 在客机内找直通盘
 
-盘当前为 NTFS,Bazzite 游戏库建议格式化 ext4:
+**不要照抄宿主机的 `/dev/disk/by-id/ata-WDC...`**——那是宿主视角。客机内看到的是 QEMU virtio-scsi 设备:
 
 ```bash
-# Bazzite 内以 sudo 执行(格式化需输 YES;已格式化过则加 --skip-format)
-sudo ./bazzite-init.sh --disk /dev/disk/by-id/ata-WDC_WD10EZEX-08WN4A0_...
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
+ls -l /dev/disk/by-id/ | grep -v part
 ```
 
-脚本完成:ext4 格式化(显式确认)→ 挂载 `/var/mnt/games`(fstab UUID 持久化)→ 属主交给你的用户 → sshd → Flatpak Steam 授权。
+常见结果:
 
-随后进桌面模式把库加进 Steam,步骤见 **7.2.1**。
+- `/dev/sdb` 或 `/dev/vdb`(容量约 1TB)
+- `/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1`
 
-#### 7.2.1 桌面模式添加 Steam 游戏库(Flatpak + 手动加库)
+按容量/型号认准那块 1TB 盘。
 
-大屏(游戏模式)UI 隐藏了手动添加库入口,Steam 又以 Flatpak 沙盒运行——首次需在**桌面模式**加库,一次配置永久生效:
+### 9.3 运行初始化脚本
 
-1. **回退摘卡**(若显卡已直通;命令见 [显卡直通](../显卡直通.md) §6)→ 重启后用 noVNC + 键鼠操作。摘卡后 gamescope 无硬件加速可能卡死:按 **Ctrl+Alt+F3** 进 TTY 登录 → `sudo steamos-session-select desktop` 进桌面;
-2. **授权挂载目录**(bazzite-init 已对 `/var/mnt/games` 执行过,仅手动换过挂载路径时重跑):
-   ```bash
-   flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
-   ```
-3. 桌面模式打开 Steam → 设置 → 存储 → **+ 添加库** →「让我在另一个位置选择」→ 在 `/var/mnt/games` 下新建并选中 `SteamLibrary` → 添加;
-4. 完成加库后恢复直通(`qm stop` → 挂回 hostpci0 + `vga none` → 启动),回游戏模式即可看到新库。
+```bash
+chmod +x bazzite-init.sh
+sudo ./bazzite-init.sh --dry-run --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+```
 
-> 桌面模式想用手柄操作:右摇杆=鼠标、RT/LT=左右键、A=回车(需 Steam 在运行);手柄异常直接改用 noVNC 键鼠。
+脚本完成:
 
-### 7.3 Xbox 手柄
+- `--mount` 先 `realpath -m` 规范化;拒绝空白/控制字符/`#` 与 `/etc`、`/usr`、`/boot`、`/home` 等关键路径
+- ext4 格式化(必须输入大写 `YES`;`--skip-format` 跳过)→ 挂载 `/var/mnt/games`
+- fstab UUID 标记块(`nofail`)原子替换;执行前备份 `/etc/fstab.bak-<时间戳>-<pid>`;**挂载未成功会自动恢复备份**
+- 创建 `/var/mnt/games/SteamLibrary`,属主交给你的用户;会检查 `SteamLibrary/steamapps` 嵌套属主
+- **sshd 在磁盘操作前尽早启用**(缺失时只提示 `rpm-ostree install openssh-server` → 重启 → 重跑,不自动重启)
+- 仅当检测到 Flatpak Steam 时以桌面用户执行 override;原生 Steam 不需要
 
-适配器已随 attach 直通。验证与配对:
+安全守卫:目标是根/系统盘、已挂载、swap、LVM/RAID/加密/ZFS/bcache 时直接拒绝;系统挂载点无法解析到块设备时 fail-closed。`$MOUNT` 被旧盘占用会在格式化前拒绝。已托管盘或 `label=bazzite-games` 的盘默认不再格式化;要重来必须显式 `--force-format`(且需先 `umount`)。常用参数:
+
+| 参数 | 说明 |
+| --- | --- |
+| `--mount PATH` | 挂载点,默认 `/var/mnt/games`;先 realpath 规范化 |
+| `--user NAME` | 属主用户;默认 `SUDO_USER`,否则 UID>=1000 的唯一桌面用户;多用户时必须指定 |
+| `--skip-format` | 盘已有 ext4/xfs/btrfs,仅挂载 |
+| `--force-format` | 重新格式化已托管/带 label 的盘(仍要 YES) |
+| `--no-chown` | 不改属主、不建 SteamLibrary |
+| `--yes` | 跳过非破坏性确认(格式化仍要 YES) |
+| `--dry-run` / `--debug` | 只读计划 / `set -x` |
+
+> 在 `sudo -i` 或 root shell 中运行时 `SUDO_USER` 为空,脚本会从 `getent passwd` 枚举桌面用户;有多个时**必须** `--user <名称>`,不再静默取第一个。
+>
+> 如果 mkfs 之后 fstab/挂载失败,盘已经是 ext4;修复问题后重跑请加 `--skip-format`,避免二次格式化。
+
+### 9.4 Xbox 手柄
+
+适配器已随 attach 直通。验证:
 
 ```bash
 ls /sys/class/xone/        # 出现 dongle0 = 驱动正常
 ```
 
-配对:适配器圆键 → 手柄**顶部小圆钮**(不是 logo 键)。异常时按 [USB直通](../USB直通.md) §3.3 Linux 链路排错(宿主 mt76 黑名单沿用;若固件/SELinux 问题,Bazzite 无 SELinux 默认,主要查固件路径)。
+配对:适配器圆键 → 手柄**顶部小圆钮**(不是 logo 键)。异常时按 [Xbox直通](../Xbox直通.md) §3 Linux 链路排错;Bazzite 基于 Fedora,默认启用 SELinux,固件加载失败按该文 SELinux 小节处理。
 
-### 7.4 显示细节(可选)
+### 9.5 显示细节(可选)
 
 - gamescope 输出分辨率随电视 EDID 自动;需强制时在 Steam 启动选项配 `gamescope -W 3840 -H 2160 -r 60 -- %command%`
-- 电视关闭后 gamescope 会话可能退出:保持电视开机,或插 **HDMI 假负载**(官方推荐做法,见 §1)
+- 电视关闭后 gamescope 会话可能退出:保持电视开机,或插 **HDMI 假负载**(官方推荐做法)
 
-## 8. 收尾与日常
+## 10. Steam 使用额外存储
+
+### 10.1 前提:原生 Steam + 属主
+
+现行 Bazzite Deck 镜像的 Steam 是**系统原生**的,不是 Flatpak 沙盒;能否写直通盘取决于挂载点属主,而不是 `flatpak override`。`bazzite-init.sh` 已把 `/var/mnt/games` 和 `SteamLibrary` 交给你的用户。
+
+```bash
+findmnt /var/mnt/games
+ls -ld /var/mnt/games /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
+```
+
+若 `steamapps` 属主不是你的桌面用户,Steam 能创建库却无法写入游戏;按 §10.4 的 `chown -R` 修正。
+
+### 10.2 进入桌面模式
+
+游戏模式下 Steam 大屏 UI 可能隐藏"手动浏览路径"入口,添加库在桌面模式完成:
+
+- Steam 电源菜单 → 切换到桌面模式;或
+- `Ctrl+Alt+F3` 进 TTY → `sudo steamos-session-select desktop`
+
+桌面画面走直通显卡(电视);noVNC 仍是黑屏,属正常。
+
+### 10.3 添加游戏库
+
+1. 打开 Steam 客户端
+2. 左上角 **Steam → 设置 → 存储**
+3. 当前盘旁点击 **+** → **"让我在另一个位置选择"**(英文界面 Add Drive / Let me choose another location)
+4. 浏览到 `/var/mnt/games/SteamLibrary`,点击 **添加**
+5. 存储列表出现新盘符即成功
+
+### 10.4 回游戏模式验证
+
+Steam 电源菜单 → 切换回游戏模式;库中应能看到新存储。若库不显示:
+
+```bash
+mountpoint -q /var/mnt/games && echo mounted
+ls -ld /var/mnt/games/SteamLibrary
+grep -A2 'BEGIN bazzite-init' /etc/fstab
+```
+
+- 未挂载 → `sudo mount /var/mnt/games`(检查 fstab/UUID)
+- 属主不对 → `sudo chown -R <用户>:<组> /var/mnt/games`(接管已有库时手动执行;脚本默认不递归,避免误改大目录)
+- 仍不显示 → 重启 Steam 或注销重登
+
+### 10.5 仅当 Steam 是 Flatpak 时
+
+先确认:
+
+```bash
+flatpak list --app | grep com.valvesoftware.Steam
+```
+
+若确实安装的是 Flatpak 版,以**桌面用户**执行(不要加 sudo):
+
+```bash
+flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
+```
+
+然后重启 Steam。原生 Steam 不需要这一步。
+
+### 10.6 没有电视/键鼠时的回退
+
+- 手柄可当键鼠:右摇杆移动、RT 左键、LT 右键、A 回车;Steam 设置 → 控制器 → 桌面配置
+- 必须用 noVNC 时:关机 → `bash attach-gpu.sh --vmid <vmid> detach` → 开机进桌面(std VGA)→ 加完库后再 `attach-all.sh` 恢复。这是旧版无电视场景的回退法,**不是常规步骤**
+- 旧文档里的 `startx` 不再是主方案;`steamos-session-select desktop` 即可
+
+## 11. 收尾与日常
 
 - **开机自启**:attach 已设 `startup order=1`(宿主开机自动启动本 VM)
 - **遥控开关机**:接入宿主侧 Flirc 方案 → 通用脚本 toggle,见 [Flirc遥控开关机](../Flirc遥控开关机.md)(VMID 按实际改)
 - **日常管理**:SSH 为主;游戏/画面操作在电视上(手柄)进行
-- 串流需求(如另一房间玩):Sunshine/Moonlight 需电视开着或插假负载
+- **关机**:日常用 `qm shutdown <vmid>`;改直通配置前用 `qm stop <vmid>` 冷停
+- **串流**:Sunshine/Moonlight 需电视开着或插假负载
+- **盘不在位**:fstab 的 `nofail` 只保证客机启动不被卡住;QEMU 启动时若直通盘缺失可能直接失败,开机前确认盘在位
+- **更新**:`sudo ujust update` 或 `sudo rpm-ostree update`;大版本更新后若 Steam 库/驱动异常,先重启再查
 
-## 9. 排错速查
+## 12. 排错速查
 
 | 现象 | 处理 |
 | --- | --- |
-| noVNC 黑屏 | 正常!画面在电视;需要控制台时用回退法([显卡直通](../显卡直通.md) §6) |
+| 下载中断 | `.part` 会保留;重跑脚本续传。反复无进度或服务器不支持 Range/416 时用 `--force` 从头下载 |
+| SHA 校验失败 | 若用 `--checksum-file`,先确认文件没有过期且含匹配文件名的那一行;实时 CHECKSUM 会重取一次。仍失败按提示用 `--force` |
+| 下载提示磁盘满/只读 | 脚本会先做写探测;清理空间或检查 NFS root squash/CIFS 权限后重跑 |
+| 建机提示找不到 ISO | 先跑 `bazzite-download.sh`;确认存储是 active(`pvesm status --content iso --enabled 1`);用 `--iso-store`/`--iso` |
+| 多个 Bazzite ISO | `bash bazzite-deploy.sh --list-isos` 查看;交互选择或 `--iso`;非 TTY/`--dry-run` 必须 `--iso` |
+| ISO 在第二个存储 | 脚本会搜索所有活动 ISO 存储;同名多处时用 `--iso-store` |
+| 手动 scp 的 ISO 未校验 | 宿主机运行 `bazzite-download.sh --verify-only --file <路径>`;会生成 sidecar |
+| ISO 不是 ISO9660/UDF | 文件可能截断或伪装;重新下载/上传,并用 `--verify-only` 核对 SHA |
+| VMID 被占用 | 仅建机脚本:`--vmid` 换一个;不传时 100-300 自动顺延。attach 脚本不会顺延,必须给存在的 VMID |
+| VM 名称不匹配 | 用 `--expect-name <实际名称>`;`--yes` 时必须给,避免 VMID 手误 |
+| 直通预检失败 | 未做任何修改;按预检输出修设备/挂载/VM 状态后重跑 |
+| 直通中途失败 | attach-all 会自动恢复 conf 备份;若恢复失败退出 4,按提示 `cp -a <备份> <conf>` |
+| 设备已拔掉但要去掉直通行 | 用 conf 中原始 by-id 路径 detach,或 `attach-disk.sh --scsi-index N detach`;拒绝删除系统盘卷 |
+| 给 `/dev/sdX` 报不稳定路径 | 改用 `/dev/disk/by-id/...`;确需 sdX 时加 `--allow-unstable-devpath` |
+| GPU 已有 romfile 被保留/要去掉 | 默认保留;要清空用 `--replace-pci-options` |
+| 音频未 vfio | 按 [显卡直通](../显卡直通.md) §2 让 GPU 与音频功能都绑定 `vfio-pci` |
+| noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([显卡直通](../显卡直通.md) §6) |
 | 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志 |
-| 游戏模式黑屏卡住 | Ctrl+Alt+F3 进 TTY;`steamos-session-select desktop` |
-| 手柄不识别 | 宿主 lsusb 确认 → dongle0 检查 → [USB直通](../USB直通.md) §3.3 Linux 链路 |
-| 游戏盘不显示 | 确认 scsi1 在 conf;SSH 里 `lsblk`;bazzite-init 挂载步骤重跑(--skip-format) |
-| 分辨率不对 | 电视 EDID;gamescope -W/-H 参数(§7.4) |
+| 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select desktop` |
+| 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `/sys/class/xone/dongle0` → [Xbox直通](../Xbox直通.md);旧款试 `045e:02e6` |
+| 游戏盘不显示 | 宿主 `qm config` 看 `scsiN`;客机 `lsblk`;重跑 `bazzite-init.sh`(已幂等,`--skip-format`) |
+| init 拒绝挂载点 | `--mount` 不能含空白/`#`/关键路径;先 `realpath` 看实际路径;`$MOUNT` 被旧盘占用先 `umount` |
+| init 检测到多个桌面用户 | 加 `--user <名称>`;`sudo -i` 下尤其要注意 |
+| init 格式化后 fstab/挂载失败 | fstab 会自动回滚;盘已是 ext4,修复后重跑加 `--skip-format` |
+| init 不想再格式化 | 盘带 `label=bazzite-games` 时默认跳过;要重来用 `--force-format` |
+| Steam 库添加不了 | 确认桌面模式、`findmnt /var/mnt/games`、属主;Flatpak Steam 才需要 override |
+| 权限不足/无法写入 | `ls -ld /var/mnt/games /var/mnt/games/SteamLibrary/steamapps`;必要时手动 `chown -R` |
+| 分辨率不对 | 电视 EDID;gamescope `-W/-H` 参数(§9.5) |
+| SSH 连不上 | `systemctl status sshd`;firewalld 放行;确认 IP |
+| 脚本下载失败/语法错误 | 用 §4.2 的 `.tmp` + `bash -n` 循环重下;不要直接执行半截文件 |
 | 关机变重启/挂起异常 | 直通机勿用睡眠;彻底关机走宿主 `qm shutdown` |
 
-## 10. 命令速查
+## 13. 命令速查
 
 ```bash
-# 建机 / 接入(宿主)
+# 下载 / 建机(宿主)
+cd /root/scripts
+bash bazzite-download.sh --dry-run && bash bazzite-download.sh
+bash bazzite-download.sh --verify-only --file /var/lib/vz/template/iso/bazzite-deck-stable-live-amd64.iso
+bash bazzite-deploy.sh --list-isos
 bash bazzite-deploy.sh --dry-run && bash bazzite-deploy.sh
-bash /root/scripts/attach-all.sh --vmid <vmid> --dry-run && bash /root/scripts/attach-all.sh --vmid <vmid>
 
-# 回退 / 恢复直通(宿主)
-qm stop <vmid> && qm set <vmid> -delete hostpci0 && qm set <vmid> -vga std && qm start <vmid>
-qm stop <vmid> && qm set <vmid> -hostpci0 03:00.0,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+# 安装后摘 ISO / 改引导(宿主,先关机)
+qm shutdown <vmid>
+qm set <vmid> -delete ide2
+qm set <vmid> -boot order=scsi0
+qm start <vmid>
+
+# 直通接入 / 回退(宿主,关机)
+bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC... --dry-run
+bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC...
+bash attach-all.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC... --yes --expect-name bazzite
+bash attach-gpu.sh --vmid <vmid> detach
+bash attach-usb.sh --vmid <vmid> --vidpid 045e:02fe detach
+bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/ata-WDC... detach
+bash attach-disk.sh --vmid <vmid> --scsi-index 1 detach
 
 # 客机内(SSH)
-sudo ./bazzite-init.sh --disk /dev/disk/by-id/<盘> [--skip-format]
+curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 -o bazzite-init.sh.tmp \
+  "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-init.sh" \
+  && bash -n bazzite-init.sh.tmp && mv -f bazzite-init.sh.tmp bazzite-init.sh && chmod +x bazzite-init.sh
+sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1 --dry-run
+sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+findmnt /var/mnt/games
+ls -ld /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
 systemctl --user status gamescope-session-plus@steam.service
 ls /sys/class/xone/
+
+# 仅 Flatpak Steam(桌面用户,勿 sudo)
+flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 ```
 
-## 相关文档
+## 关联文档
 
-- [README.md](README.md) — 目录索引
-- [显卡直通](../显卡直通.md) / [硬盘直通](../硬盘直通.md) / [USB直通](../USB直通.md) — PVE 通用直通指南
+- [README.md](README.md) — 目录索引与快速开始
+- [显卡直通](../显卡直通.md) / [硬盘直通](../硬盘直通.md) / [Xbox直通](../Xbox直通.md) — PVE 通用直通指南
 - [Flirc遥控开关机](../Flirc遥控开关机.md) — 遥控开关 VM
-- [Windows虚拟机部署/Windows部署指南.md](../Windows虚拟机部署/Windows部署指南.md) — 另一客机系统参考
+- [Windows虚拟机部署/Windows10-11虚拟机部署指南.md](../Windows虚拟机部署/Windows10-11虚拟机部署指南.md) — 另一客机系统参考(方案沿革 §11)
 
 ## 参考来源
 
-- Bazzite 官方对虚拟显示/假负载立场:https://github.com/ublue-os/bazzite/issues/2200
-- Proxmox GPU 直通排错:https://forum.proxmox.com/threads/issues-passing-through-gpu-to-remote-gaming-vm.167641/
-- Gamescope 参数与会话:https://botmonster.com/self-hosting/gamescope-desktop-linux-hdr-vrr-fps-limiting-steam/
+- Bazzite 下载页:<https://bazzite.gg>;直链与校验:`https://download.bazzite.gg/bazzite-deck-stable-live-amd64.iso`、`...-CHECKSUM`
+- Bazzite FAQ(Steam 属于基础镜像):<https://docs.bazzite.gg/General/FAQ/>
+- Bazzite 官方对虚拟显示/假负载立场:<https://github.com/ublue-os/bazzite/issues/2200>
+- Proxmox GPU 直通排错:<https://forum.proxmox.com/threads/issues-passing-through-gpu-to-remote-gaming-vm.167641/>
+- Gamescope 参数与会话:<https://botmonster.com/self-hosting/gamescope-desktop-linux-hdr-vrr-fps-limiting-steam/>
