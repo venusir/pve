@@ -183,9 +183,29 @@ bash bazzite-deploy.sh              # 输 Y 创建
 
 ## 6. noVNC 安装
 
-1. `qm start <vmid>`,Web UI → 该 VM → 控制台(noVNC)
-2. 安装器(Anaconda 界面,以实际镜像为准)→ 选磁盘时认准 **128G 虚拟盘**(WD 直通盘此时还没挂,无需担心)→ 创建用户与密码 → 安装 → 重启
-3. **先关机再摘除安装 ISO**(运行中删除光驱可能失败):
+### 6.1 启动并连接控制台
+
+```bash
+qm start <vmid>
+```
+
+- Web UI → 该 VM → **控制台 (Console)** → noVNC。首次启动会直接进入 Anaconda 安装器;若停在启动菜单或 `Press any key`,在控制台里按一次回车。
+- noVNC 分辨率低、鼠标指针与按键偶有延迟属正常;**安装期间不要关闭控制台页面**,断开就重新打开(安装进度保存在 VM 内,不受影响)。
+- 安装器界面文案以实际镜像为准(Anaconda 的中文翻译可能略有差异)。
+
+### 6.2 Anaconda 安装流程
+
+1. **语言 / 区域 / 键盘**:选择系统语言、时区区域与键盘布局,确认输入法可用。
+2. **安装目标 (Installation Destination)**:只勾选那块 **128G 虚拟盘**(`scsi0`)。此时 WD 直通盘还没接入,不存在选错数据盘的风险;分区方式用**自动 (Automatic)**,安装会清空该虚拟盘。
+3. **用户账户**:创建用户名与密码(该用户带 `sudo` 权限;官方不建议额外启用 root 账户)。记住用户名/密码,后续 SSH 与 `bazzite-init.sh` 的 `--user` 都要用。
+4. **网络**:安装阶段可不联网(需要时再在系统内配置)。
+5. **开始安装 (Begin Installation)** → 等待进度完成 → **重启 (Reboot)**。
+
+> 本方案建机时使用 OVMF 且**未预置 Secure Boot 密钥**,不会出现 MOK 注册界面;若在其他环境启用 Secure Boot,首次启动可能要求 Enroll MOK(密码 `universalblue`)。
+
+### 6.3 安装完成:摘除 ISO 与改引导
+
+点 Reboot 后,若又回到安装器,说明 ISO 光驱仍排在引导首位。**先在 PVE 关机,再摘除安装 ISO**(运行中删除光驱可能失败):
 
 ```bash
 qm shutdown <vmid>          # 或 qm stop <vmid>
@@ -194,34 +214,107 @@ qm set <vmid> -boot order=scsi0
 qm start <vmid>
 ```
 
+首次从硬盘启动会做部署收尾(首次启动初始化),比日常启动慢一些,属正常。
+
+### 6.4 安装期常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| 控制台断开/黑屏 | 重新打开 noVNC;确认 VM 仍在运行;安装进度不受影响 |
+| 安装器看不到磁盘 | 确认 VM 配置有 `scsi0` 且 SCSI 控制器为 VirtIO SCSI;必要时重开安装器 |
+| 分辨率低/鼠标偏移 | noVNC 的正常现象,不影响安装;装完进桌面后可调显示 |
+| 安装耗时很长 | 9GB 级镜像解压 + 首次部署,耐心等待;看 Anaconda 进度与安装详情 |
+
 ## 7. 首启与 SSH
 
-首启默认进 gamescope 游戏模式;noVNC 分辨率低属正常。若黑屏/卡住:
+### 7.1 首次启动与桌面模式
+
+- Deck 镜像首次启动会自动进入 **Steam 游戏模式 (gamescope)**;游戏模式需要 Steam 账户,没有账户时先切桌面模式。
+- 切桌面模式:游戏模式电源菜单 → **切换到桌面模式**;或 `Ctrl+Alt+F3` 进 TTY(noVNC 下可用控制台菜单的「发送组合键」),登录后执行:
+  ```bash
+  sudo steamos-session-select desktop
+  ```
+- noVNC 分辨率低属正常;切回图形会话用 `Ctrl+Alt+F1` / `F2`(以实际会话为准)。
+
+### 7.2 确认网络
 
 ```bash
-# 切 TTY:Ctrl+Alt+F3,用安装时创建的用户登录
-sudo steamos-session-select desktop    # 需要桌面模式时
+ip -4 addr show                 # 看是否拿到 IPv4
+hostname -I                     # 快速取 IP
+nmcli device status             # 网卡应为 connected
+nmcli connection show           # 连接名(通常 "Wired connection 1")
 ```
 
-1. **确认网络**:`ip a`;可选更新 `sudo ujust update`(或 `sudo rpm-ostree update`)
-2. **启用 sshd**:
-   ```bash
-   sudo systemctl enable --now sshd
-   ```
-   若提示无该服务(部分镜像未含):
-   ```bash
-   sudo rpm-ostree install openssh-server
-   sudo systemctl reboot
-   # 重启后
-   sudo systemctl enable --now sshd
-   ```
-3. 记下 IP;SSH 不通时检查 firewalld(`sudo firewall-cmd --list-all`,临时放行 `--add-service=ssh`)
-4. **在客机内获取初始化脚本**(脚本是 ASCII 路径,可直接 curl):
-   ```bash
-   curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-init.sh"
-   chmod +x bazzite-init.sh
-   ```
-   或从宿主机传:`scp /root/scripts/bazzite-init.sh <用户>@<VM-IP>:~/`
+- VM 网卡应为 **VirtIO**,桥接 **`vmbr0`**;DHCP 正常时可直接进入下一步。
+- 若没有 IP:检查 PVE 桥接与上游 DHCP;必要时 `sudo nmcli connection up "Wired connection 1"`(连接名按实际替换)。
+- 需要固定 IP 时(示例,按你的网段修改):
+  ```bash
+  sudo nmcli con mod "Wired connection 1" ipv4.method manual \
+    ipv4.addresses 192.168.1.50/24 ipv4.gateway 192.168.1.1 ipv4.dns 192.168.1.1
+  sudo nmcli con up "Wired connection 1"
+  ```
+
+### 7.3 启用 SSH
+
+Bazzite 内置了 SSH 配方,优先用它(在**宿主终端/桌面模式**执行,不要在 Distrobox/Toolbox 里执行):
+
+```bash
+ujust ssh enable        # 启用并启动 sshd,打印主机名/IP
+# 或交互式:
+ujust toggle-ssh
+```
+
+手动等价:
+
+```bash
+sudo systemctl enable --now sshd
+systemctl status sshd            # active (running)
+sudo ss -lntp | grep ':22'       # 确认监听
+```
+
+若提示没有 sshd 服务(部分镜像未含):
+
+```bash
+sudo rpm-ostree install openssh-server
+sudo systemctl reboot
+# 重启后
+sudo systemctl enable --now sshd
+```
+
+> 可选更新系统:`sudo ujust update`(或 `sudo rpm-ostree update`)。首次联网更新可能较慢,可稍后再做。
+
+### 7.4 防火墙与首次连接
+
+```bash
+# 客机内:确认 firewalld 放行 SSH
+sudo firewall-cmd --list-all
+# 未放行时:
+sudo firewall-cmd --permanent --add-service=ssh && sudo firewall-cmd --reload
+```
+
+在**宿主机/你的电脑**上连接:
+
+```bash
+ssh <用户>@<VM-IP>
+```
+
+- 建议配密钥登录:`ssh-keygen -t ed25519`(已有可跳过)→ `ssh-copy-id <用户>@<VM-IP>`;之后可在 `~/.ssh/config` 里加别名(如 `Host bazzite` / `HostName <IP>` / `User <用户>`)。
+- 常见失败:
+  - `Connection refused` → sshd 未启用或防火墙未放行;
+  - 连接超时 → IP 不对、VM 未联网、或 PVE 桥接配置问题;
+  - 重装/重建 VM 后 host key 变化 → `ssh-keygen -R <VM-IP>` 清掉旧记录。
+- 仅在内网使用;不要把 22 端口映射到公网。
+
+### 7.5 在客机内获取初始化脚本
+
+脚本是 ASCII 路径,可直接在客机内下载:
+
+```bash
+curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-init.sh"
+chmod +x bazzite-init.sh
+```
+
+或从宿主机传:`scp /root/scripts/bazzite-init.sh <用户>@<VM-IP>:~/`
 
 此后管理以 SSH 为主,游戏画面只走电视。
 
@@ -537,6 +630,7 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 ## 参考来源
 
 - Bazzite 下载页:<https://bazzite.gg>;直链与校验:`https://download.bazzite.gg/bazzite-deck-stable-live-amd64.iso`、`...-CHECKSUM`
+- Bazzite 安装指南(Anaconda 流程 / Secure Boot / 首启):<https://docs.bazzite.gg/General/Installation_Guide/install-guide/>
 - Bazzite FAQ(Steam 属于基础镜像):<https://docs.bazzite.gg/General/FAQ/>
 - Bazzite 官方对虚拟显示/假负载立场:<https://github.com/ublue-os/bazzite/issues/2200>
 - Proxmox GPU 直通排错:<https://forum.proxmox.com/threads/issues-passing-through-gpu-to-remote-gaming-vm.167641/>
