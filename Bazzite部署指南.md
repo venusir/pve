@@ -659,6 +659,20 @@ ls -ld /var/mnt/games /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/st
 4. 浏览到 `/var/mnt/games/SteamLibrary`,点击 **添加**
 5. 存储列表出现新盘符即成功
 
+> **没有键鼠 / 不方便切桌面**:Steam 运行中,在客机 SSH(以 `venusir`,不要 `sudo`)执行:
+> ```bash
+> mkdir -p /var/mnt/games/SteamLibrary/steamapps
+> path=/var/mnt/games/SteamLibrary
+> enc=$(printf %s "$path" | od -An -tx1 | tr -d ' \n' | sed 's/../%&/g')
+> steam "steam://addlibraryfolder/$enc"
+> ```
+> 路径必须**完整百分号编码**(未编码的绝对路径会被 Steam 静默忽略);Steam 异步更新,等 30–60 秒后验证:
+> ```bash
+> grep -n 'var/mnt/games' ~/.local/share/Steam/steamapps/libraryfolders.vdf
+> ls -ld /var/mnt/games/SteamLibrary/steamapps
+> ```
+> 实测(2026-11-28):Game Mode + 仅手柄环境下该方案成功——VDF 出现该路径、`steamapps` 创建,Game Mode 存储页可见新盘。若仍不行,用 `steam "steam://open/console"` 后在 Console 输入 `library_folder_add /var/mnt/games/SteamLibrary`。
+
 ### 10.4 回游戏模式验证
 
 Steam 电源菜单 → 切换回游戏模式;库中应能看到新存储。若库不显示:
@@ -737,7 +751,7 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | init 检测到多个桌面用户 | 加 `--user <名称>`;`sudo -i` 下尤其要注意 |
 | init 格式化后 fstab/挂载失败 | fstab 会自动回滚;盘已是 ext4,修复后重跑加 `--skip-format` |
 | init 不想再格式化 | 盘带 `label=bazzite-games` 时默认跳过;要重来用 `--force-format` |
-| Steam 库添加不了 | 确认桌面模式、`findmnt /var/mnt/games`、属主;Flatpak Steam 才需要 override |
+| Steam 库添加不了 | 确认 `findmnt /var/mnt/games`、属主;Game Mode/无键鼠时用 §10.3 的 `steam://addlibraryfolder`(**路径需百分号编码**);Flatpak Steam 才需要 override |
 | 权限不足/无法写入 | `ls -ld /var/mnt/games /var/mnt/games/SteamLibrary/steamapps`;必要时手动 `chown -R` |
 | 分辨率不对 | 电视 EDID;gamescope `-W/-H` 参数(§9.5) |
 | SSH 连不上 | `systemctl status sshd`;firewalld 放行;确认 IP |
@@ -777,6 +791,10 @@ sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘> --dry-run
 sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘>
 findmnt /var/mnt/games
 ls -ld /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
+# Steam 库(Game Mode/无键鼠;Steam 需在运行,勿 sudo;路径需百分号编码)
+path=/var/mnt/games/SteamLibrary
+enc=$(printf %s "$path" | od -An -tx1 | tr -d ' \n' | sed 's/../%&/g')
+steam "steam://addlibraryfolder/$enc"
 systemctl --user status gamescope-session-plus@steam.service
 ls /sys/class/xone/ 2>/dev/null || ls /sys/bus/usb/drivers/xone-dongle/
 
