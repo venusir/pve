@@ -144,7 +144,7 @@ resolve_gpu() {
     fi
     mapfile -t found < <(detect_gpus)
     if [[ ${#found[@]} -eq 0 ]]; then
-        die "未自动检测到 vfio-pci 接管的显示设备;请用 --gpu <地址> 指定"
+        die "未自动检测到 vfio-pci 接管的显示设备:请先按 PCIe直通.md §1.2 绑定 vfio-pci,或用 --gpu 指定已绑定的地址(可先 lspci -nnk 查看当前驱动)"
     elif [[ ${#found[@]} -gt 1 ]]; then
         echo "[错误] 检测到多个 vfio-pci 显示设备,请用 --gpu 指定:" >&2
         printf '  - %s\n' "${found[@]}" >&2

@@ -4,6 +4,8 @@
 > **脚本化**:显卡挂载/回退用 [scripts/attach-gpu.sh](scripts/attach-gpu.sh)(attach|detach;`--yes`/`--expect-name`,自动检测 vfio 显示设备,音频优先同总线 `.1`(非 .1 布局用 `--audio-id`/`--audio-addr`),保留 `romfile=` 等旧选项,detach 按 PCI 地址且设备缺失可回退);整盘挂载/移除用 [scripts/attach-disk.sh](scripts/attach-disk.sh)(attach|detach;`--yes`/`--expect-name`,自动把 `/dev/sdX` 解析为 by-id,`--dry-run` 不提问,挂载/holder/系统盘守卫;设备缺失可 `--scsi-index` detach)
 > 示例环境:见 [README.md](README.md)(作者实测,仅参考);命令中的 GPU/音频 ID、PCI 地址与磁盘 by-id 请按 `lspci -nn` / `lsblk` 替换
 > 关联:USB 设备直通见 [Xbox直通.md](Xbox直通.md)
+>
+> **前置条件**:显卡直通前必须先完成 §1.2 的 VFIO/IOMMU 宿主配置,使 `lspci -nnk` 中目标显卡显示 `Kernel driver in use: vfio-pci`;否则 `attach-gpu.sh` 会报“未检测到 vfio-pci 显示设备”(可先用 `--skip-gpu` 验证其他组件)。
 
 ---
 
@@ -15,10 +17,12 @@
 - 虚拟机必须 **q35 机型**(PCIe 直通必需),Windows 11 另需 OVMF(UEFI)+ TPM(见 Windows 部署指南)
 - `x-vga=1` + 显示置 none 时,显卡成为虚拟机唯一显示输出,画面走物理接口(HDMI/DP)
 
-### 1.2 宿主机一次性准备
+### 1.2 前置准备:宿主机一次性配置(必须先完成)
+
+> 这一步是直通的**前置条件**,必须在运行 `attach-gpu.sh` / `attach-all.sh` 之前完成。判断标准:`lspci -nnk` 中目标显卡显示 `Kernel driver in use: vfio-pci`。
 
 ```bash
-# 1) BIOS:开启 IOMMU(VT-d / SVM)、Above 4G Decoding(8GB+ 显存卡必需);可选 ErP
+# 1) BIOS:开启 IOMMU(VT-d / SVM)、Above 4G Decoding(大显存卡常见前提);可选 ErP
 
 # 2) 内核参数(/etc/default/grub → update-grub → 重启)
 #    GRUB_CMDLINE_LINUX_DEFAULT 追加(按 CPU 平台二选一):
@@ -27,9 +31,10 @@
 
 # 3) 查设备实际 ID(以实测为准,别抄示例;方括号内即 vendor:device)
 lspci -nn | grep -iE 'VGA|Audio'
+#    并非所有显卡都带音频功能:有音频时把 GPU 与音频 ID 都填;无音频只填 GPU ID
 
-# 4) VFIO 绑定(显卡 ID + 音频 ID 一起)
-echo "options vfio-pci ids=<GPU ID>,<音频 ID>" > /etc/modprobe.d/vfio.conf
+# 4) VFIO 绑定(GPU ID 必填;音频 ID 按实际存在与否)
+echo "options vfio-pci ids=<GPU ID>[,<音频 ID>]" > /etc/modprobe.d/vfio.conf
 echo -e "vfio\nvfio_iommu_type1\nvfio_pci" >> /etc/modules
 update-initramfs -u -k all && reboot
 
@@ -47,14 +52,16 @@ ls -l /sys/kernel/iommu_groups/*/devices/ | grep '<GPU 地址前缀>'
 
 - **同组设备必须整体直通**(否则无法启动或设备异常)
 - 显卡 + 音频同卡常分属相邻独立组(如 10/11)——各自单设备时**可分别直通**,互不牵连
+- 并非所有显卡都有音频功能,音频也不一定在同总线 `.1`;以 `lspci -nn` 实际输出为准,没有音频就只直通显卡
 - 组内混入宿主设备(网卡等)时需 `pcie_acs_override=downstream`(不推荐,先换插槽)
 
 ### 1.4 挂载到虚拟机(关机状态)
 
 ```bash
+# hostpciN 用空闲槽位(attach-gpu.sh 会自动选);下面以 0/1 为例
 # 显卡作为主显示(x-vga=1)直通
 qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1
-# 同卡 HDMI/DP 音频功能单独一条
+# 仅当显卡带音频功能时再加一条(地址以 lspci 为准,不一定是 .1)
 qm set <vmid> -hostpci1 <音频地址>,pcie=1
 # 画面完全交给直通卡
 qm set <vmid> -vga none
@@ -71,10 +78,10 @@ GUI 等价:硬件 → 添加 → PCI 设备(勾选 PCI-Express / Primary GPU / A
 ### 1.6 回退维护法(需要 noVNC/虚拟显示时)
 
 ```bash
-# 回退(等效"临时禁用显卡")
-qm stop <vmid> && qm set <vmid> -delete hostpci0 && qm set <vmid> -vga std && qm start <vmid>
+# 回退(等效"临时禁用显卡";hostpciN 以 qm config 实际槽位为准,也可直接用 attach-gpu.sh detach)
+qm stop <vmid> && qm set <vmid> -delete <hostpciN> && qm set <vmid> -vga std && qm start <vmid>
 # 恢复
-qm stop <vmid> && qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+qm stop <vmid> && qm set <vmid> -<hostpciN> <GPU 地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
 ```
 
 仅摘显卡保留音频时,QEMU 报 `Cannot reset device ... depends on group N` 警告——**无害,忽略**(复位依赖同卡另一功能,不阻塞运行)。
@@ -85,6 +92,7 @@ qm stop <vmid> && qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1 && qm set 
 | --- | --- |
 | 直通后无画面 | 线插在直通卡物理口(非核显口);电视/显示器输入源;先装驱动再挂卡(§1.5) |
 | 需要回控制台 | 回退法(§1.6) |
+| 脚本报“未检测到 vfio-pci 显示设备” | 前置准备未完成,见 §1.2;或先用 `--skip-gpu` 验证其他组件 |
 | Windows 显卡 Code 43 | 驱动重装;宿主整机重启一次清复位状态;确认 Above 4G 已开 |
 | 二次启动报 vfio reset 失败 | 警告无害;设备异常时宿主重启 |
 | 核显/宿主显示异常 | 无头使用,参数中 nomodeset 保留即可 |
@@ -95,7 +103,7 @@ qm stop <vmid> && qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1 && qm set 
 ```bash
 lspci -nnk | grep -A3 -iE 'VGA|Display'      # 确认 vfio-pci 接管
 qm config <vmid> | grep hostpci              # 确认挂载
-qm stop <vmid> && qm set <vmid> -hostpci0 <地址>,pcie=1,x-vga=1 && qm start <vmid>
+qm stop <vmid> && qm set <vmid> -<hostpciN> <地址>,pcie=1,x-vga=1 && qm start <vmid>
 ```
 
 ---
@@ -120,10 +128,10 @@ lsblk
 lsblk -o NAME,MOUNTPOINTS /dev/disk/by-id/<盘>     # MOUNTPOINTS 应为空
 
 # 3) 挂给虚拟机(VM 关机状态)
-qm set <vmid> -scsi1 /dev/disk/by-id/ata-XXXX       # scsi1 = 第二个 SCSI 盘
+qm set <vmid> -scsiN /dev/disk/by-id/<盘>           # scsiN 用空闲槽位(attach-disk.sh 自动选)
 
 # 4) 验证
-qm config <vmid> | grep scsi1
+qm config <vmid> | grep scsiN
 ```
 
 - 用 **by-id 路径**而非 /dev/sdX(盘符会漂移)
@@ -133,7 +141,7 @@ qm config <vmid> | grep scsi1
 
 ```bash
 lspci -nnk | grep -A3 -i 'SATA'        # 确认控制器地址
-qm set <vmid> -hostpci0 <控制器地址>,pcie=1
+qm set <vmid> -<hostpciN> <控制器地址>,pcie=1    # hostpciN 用空闲槽位
 ```
 
 前提:该控制器只接数据盘、不接宿主系统/引导盘;直通后其下所有盘归 VM。
@@ -157,13 +165,13 @@ sudo mount /dev/vdb /mnt/data
 1. **数据清空发生在客户机内格式化那一步**——宿主侧操作全程不触碰数据
 2. **系统安装/重装时选盘认容量**:直通盘(无分区表)在 Windows 安装器里显示为"未分配",容量明显大于虚拟盘——**别把系统装上去**(区分:虚拟盘容量 vs 直通盘实际容量)
 3. 直通盘**宿主不要再挂载/使用**(双写风险)
-4. 需回收盘时:VM 关机 → `qm set <vmid> -delete scsi1` → 盘回到宿主可用
+4. 需回收盘时:VM 关机 → `qm set <vmid> -delete <scsiN>` → 盘回到宿主可用
 
 ### 2.6 常见问题
 
 | 现象 | 处理 |
 | --- | --- |
-| 客户机看不到盘 | VM 冷启动(非重启);确认 scsi1 在 conf;确认盘未被宿主占用 |
+| 客户机看不到盘 | VM 冷启动(非重启);确认 scsiN 在 conf;确认盘未被宿主占用 |
 | Windows 显示"脱机" | 磁盘管理 → 右键 → 联机 |
 | Windows 显示未初始化 | GPT 初始化后新建卷(见 §2.4) |
 | 盘符每次变化 | 磁盘管理里固定盘符 |
@@ -172,12 +180,12 @@ sudo mount /dev/vdb /mnt/data
 ### 2.7 命令速查
 
 ```bash
-# 挂载 / 卸载直通盘
-qm set <vmid> -scsi1 /dev/disk/by-id/<盘>
-qm set <vmid> -delete scsi1
+# 挂载 / 卸载直通盘(scsiN 用空闲槽位)
+qm set <vmid> -scsiN /dev/disk/by-id/<盘>
+qm set <vmid> -delete <scsiN>
 
 # 控制器直通
-qm set <vmid> -hostpci0 <控制器地址>,pcie=1
+qm set <vmid> -<hostpciN> <控制器地址>,pcie=1    # hostpciN 用空闲槽位
 ```
 
 ## 关联文档

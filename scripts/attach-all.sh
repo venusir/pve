@@ -226,7 +226,7 @@ preflight() {
     [[ $SKIP_DISK -eq 0 ]] && { bash "$SELF_DIR/attach-disk.sh" --vmid "$VMID" "${DISK_ARGS[@]}" "${COMMON[@]}" --dry-run || return 1; }
     return 0
 }
-preflight || die "预检失败,未做任何修改"
+preflight || die "预检失败,未做任何修改(若 GPU 尚未绑定 vfio-pci,可先用 --skip-gpu 验证其他组件)"
 
 if [[ $DRY_RUN -eq 1 ]]; then
     echo "=== 组合附加项 ==="
