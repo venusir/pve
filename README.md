@@ -75,4 +75,4 @@ PVE(Proxmox VE)平台相关的个人笔记与一键脚本:宿主直通(PCIe 显�
 - **冷启动**:USB / PCI 直通配置改动后必须**完全关机再开机**,重启不生效。
 - **干跑**:所有脚本支持 `--dry-run`;自动化 `--yes` 需同时给 `--expect-name` 防止 VMID 手误。
 - **按实测替换**:文档中的硬件 ID、PCI 地址、`by-id` 盘符以本机 `lspci` / `lsblk` 为准。
-- **脚本位置**:可 `curl` 到宿主 `/root/scripts/` 使用(raw URL 指向 wiki 的 `PVE/scripts/`)。
+- **脚本位置**:可 `curl` 到宿主 `/root/scripts/` 使用(raw URL 指向本仓库的 `scripts/`)。

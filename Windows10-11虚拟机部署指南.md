@@ -141,7 +141,7 @@ grep -c storage.cfg win11-htpc-deploy.sh        # ≥1 为新版(attach-all 家�
 mkdir -p /root/scripts && cd /root/scripts
 for s in attach-gpu attach-usb attach-disk attach-all; do
   curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
-    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/$s.sh" \
+    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$s.sh" \
     || { echo "下载失败: $s"; break; }
   bash -n "$s.sh.tmp" || { echo "脚本语法错误: $s"; break; }
   mv -f "$s.sh.tmp" "$s.sh"

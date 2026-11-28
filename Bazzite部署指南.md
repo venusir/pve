@@ -36,7 +36,7 @@
 mkdir -p /root/scripts && cd /root/scripts
 curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
   -o bazzite-download.sh.tmp \
-  "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-download.sh" \
+  "https://raw.githubusercontent.com/venusir/pve/main/scripts/bazzite-download.sh" \
   && bash -n bazzite-download.sh.tmp \
   && mv -f bazzite-download.sh.tmp bazzite-download.sh \
   && chmod +x bazzite-download.sh
@@ -142,7 +142,7 @@ grep -nE 'hostpci|usb[0-9]+:|scsi[0-9]+: /dev/(disk/by-id|sd|vd|nvme)' \
 mkdir -p /root/scripts && cd /root/scripts
 for s in bazzite-download bazzite-deploy bazzite-init attach-gpu attach-usb attach-disk attach-all; do
   curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
-    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/$s.sh" \
+    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$s.sh" \
     || { echo "下载失败: $s"; break; }
   bash -n "$s.sh.tmp" || { echo "脚本语法错误: $s"; break; }
   mv -f "$s.sh.tmp" "$s.sh"
@@ -310,7 +310,7 @@ ssh <用户>@<VM-IP>
 脚本是 ASCII 路径,可直接在客机内下载:
 
 ```bash
-curl -fLO "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-init.sh"
+curl -fLO "https://raw.githubusercontent.com/venusir/pve/main/scripts/bazzite-init.sh"
 chmod +x bazzite-init.sh
 ```
 
@@ -609,7 +609,7 @@ bash attach-disk.sh --vmid <vmid> --scsi-index 1 detach
 
 # 客机内(SSH)
 curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 -o bazzite-init.sh.tmp \
-  "https://raw.githubusercontent.com/venusir/wiki/main/PVE/scripts/bazzite-init.sh" \
+  "https://raw.githubusercontent.com/venusir/pve/main/scripts/bazzite-init.sh" \
   && bash -n bazzite-init.sh.tmp && mv -f bazzite-init.sh.tmp bazzite-init.sh && chmod +x bazzite-init.sh
 sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1 --dry-run
 sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
