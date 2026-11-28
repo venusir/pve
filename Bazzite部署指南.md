@@ -18,6 +18,7 @@
 
 - 目标:客厅/电视旁的 Bazzite 游戏虚拟机——6650 XT 直通出画面、Xbox 手柄无线游玩、WD 1TB 直通为 Steam 游戏库
 - **画面承载**:Bazzite 官方仅支持"物理显示器"或 **HDMI/DP 假负载**(虚拟显示驱动不受支持)。本方案以**电视物理直连**为主;若需电视关闭时串流,买一个 HDMI 假负载插在 6650 XT 上即可
+- **显卡驱动**:Bazzite 镜像自带 amdgpu、Mesa/RADV 与 Vulkan,无需安装 AMD 厂商驱动;客机内核对见 §9.6
 - 定位:**纯游戏机**。此前"Win11 兼顾影音"方案已放弃,沿革见 [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md) §11
 - 脚本分工(仓库 `scripts/`,ASCII raw URL,可在宿主机/客机直接 `curl`):
 
@@ -601,6 +602,29 @@ dmesg | grep -i xone | tail
 - 串流(Sunshine/Moonlight)同样需要电视开着或假负载,详见 §11。
 - 桌面模式分辨率在 KDE 显示设置里调;noVNC 此时仍是黑屏,属正常。
 
+### 9.6 客机显卡驱动核对(可选)
+
+Bazzite 镜像自带 **amdgpu 内核驱动、Mesa/RADV 与 Vulkan**,不需要、也不建议安装 AMD 厂商驱动(amdgpu-pro)。直通后有画面但担心“没走显卡/软件渲染”时,在客机内核对:
+
+```bash
+# 客机内:地址与宿主不同,以客机 lspci 为准
+lspci -nnk | grep -A3 -iE 'VGA|Display'      # 期望 Kernel driver in use: amdgpu
+ls -l /dev/dri/                              # 期望 card0 / renderD128
+lsmod | grep amdgpu
+sudo dmesg | grep -iE 'amdgpu|drm' | tail -20
+
+# 图形栈:应为 Mesa/radeonsi + RADV,而不是 llvmpipe
+glxinfo -B | grep -E 'OpenGL renderer|OpenGL version'
+vulkaninfo --summary | grep -E 'driverName|deviceName'
+```
+
+判断与处理:
+
+- `glxinfo` 显示 **llvmpipe** = 软件渲染:确认 `amdgpu` 已加载、客机 `/proc/cmdline` 没有 `nomodeset`;必要时 `sudo ujust update` 后重启。
+- `lspci` 看不到显卡:回宿主 `qm config <vmid>` 核对 `hostpci` 是否存在,并冷启动 VM。
+- 看到显卡但 `Kernel driver in use` 不是 `amdgpu`:更新 Bazzite、查 `dmesg` 固件报错;本指南基于 AMD,NVIDIA 需改用 Bazzite NVIDIA 镜像(不在本文范围)。
+- 桌面正常但游戏/Steam 异常:先看 gamescope 会话与显示/假负载(§9.5),不一定是驱动问题。
+
 ## 10. Steam 使用额外存储
 
 ### 10.1 前提:原生 Steam + 属主
@@ -698,7 +722,10 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | GPU 已有 romfile 被保留/要去掉 | 默认保留;要清空用 `--replace-pci-options` |
 | 音频未 vfio | 按 [PCIe直通](PCIe直通.md) §1.2 让 GPU 与音频功能都绑定 `vfio-pci` |
 | noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([PCIe直通](PCIe直通.md) §1.6) |
-| 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志 |
+| 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志;驱动核对见 §9.6 |
+| 客机 `lspci` 看不到直通显卡 | 宿主 `qm config` 核对 `hostpci`;冷启动 VM |
+| `glxinfo` 显示 llvmpipe / 游戏卡顿 | 软件渲染:查 `amdgpu`、`dmesg`、客机 `nomodeset`;更新后重启 |
+| Vulkan/OpenGL 初始化失败 | 确认 Mesa/RADV 生效;`vulkaninfo` 查看详情;更新 Bazzite |
 | 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select desktop` |
 | 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `/sys/class/xone/dongle0` → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
 | 游戏盘不显示 | 宿主 `qm config` 看 `scsiN`;客机 `lsblk`;重跑 `bazzite-init.sh`(已幂等,`--skip-format`) |
