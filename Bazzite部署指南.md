@@ -316,6 +316,8 @@ chmod +x bazzite-init.sh
 
 或从宿主机传:`scp /root/scripts/bazzite-init.sh <用户>@<VM-IP>:~/`
 
+> **此处只下载,不要现在执行**:直通盘要到 §8 才接入,`--disk` 要用 §9.2 在客机内查到的路径;§9.3 才运行 `sudo ./bazzite-init.sh ...`。现在把脚本放好即可,也可以留到 §9.3 再下载。
+
 此后管理以 SSH 为主,游戏画面只走电视。
 
 ## 8. 接入直通(关机状态)
