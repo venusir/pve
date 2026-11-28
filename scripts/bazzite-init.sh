@@ -72,8 +72,15 @@ info() { echo "[信息] $*"; }
 warn() { echo "[警告] $*" >&2; }
 
 # sshd 可能以 service 或 socket 形式提供;当前 SSH 会话本身也说明它可用
-sshd_present() { systemctl list-unit-files 2>/dev/null | grep -Eq '^sshd(@)?\.(service|socket)'; }
+sshd_present() {
+    systemctl list-unit-files 2>/dev/null | grep -Eq '^sshd(@)?\.(service|socket)' && return 0
+    systemctl cat sshd.service >/dev/null 2>&1 && return 0
+    systemctl cat sshd.socket >/dev/null 2>&1 && return 0
+    systemctl cat 'sshd@.service' >/dev/null 2>&1 && return 0
+    return 1
+}
 sshd_active() { systemctl is-active --quiet sshd.service 2>/dev/null || systemctl is-active --quiet sshd.socket 2>/dev/null; }
+sshd_ready() { sshd_active || [[ -n "${SSH_CONNECTION:-}" ]] || sshd_present; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -360,7 +367,7 @@ echo "  挂载点    : $MOUNT(realpath 规范化;fstab 标记块,UUID 持久化)
 echo "  属主      : ${TARGET_USER:-<跳过>}${TARGET_GROUP:+:$TARGET_GROUP}"
 echo "  SteamLibrary: $MOUNT/SteamLibrary"
 echo "  fstab     : $([ $MANAGED -eq 1 ] && echo '已有托管块,将原子重写' || echo '将新增托管块')"
-echo "  sshd      : $(sshd_present && echo '已安装(按需启用)' || echo '未安装(给出安装顺序)')"
+echo "  sshd      : $(sshd_ready && echo '已安装/运行' || echo '未安装(给出安装顺序)')"
 echo "  Steam     : $(command -v steam >/dev/null 2>&1 && echo '原生' || echo '未检测到原生')"
 echo "============================================================"
 
