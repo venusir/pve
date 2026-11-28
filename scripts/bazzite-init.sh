@@ -515,7 +515,7 @@ ls -ld "$MOUNT" "$MOUNT/SteamLibrary" 2>/dev/null || true
 df -h "$MOUNT" | tail -n 1 || true
 echo
 log "下一步:"
-echo "  1. 切桌面模式: sudo steamos-session-select plasma"
+echo "  1. 切桌面模式: steamos-session-select plasma(不要加 sudo)"
 echo "  2. Steam → 设置 → 存储 → + → \"让我在另一个位置选择\""
 echo "     选择 $MOUNT/SteamLibrary 并添加"
 echo "  3. 回游戏模式确认库可见;详细步骤见指南第 10 节"

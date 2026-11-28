@@ -232,9 +232,11 @@ qm start <vmid>
 - Deck 镜像首次启动会自动进入 **Steam 游戏模式 (gamescope)**;游戏模式需要 Steam 账户,没有账户时先切桌面模式。
 - 切桌面模式:游戏模式电源菜单 → **切换到桌面模式**;或 `Ctrl+Alt+F3` 进 TTY(noVNC 下可用控制台菜单的「发送组合键」),登录后执行:
   ```bash
-  sudo steamos-session-select plasma
+  steamos-session-select plasma
   ```
   > Bazzite 的会话名以 `steamos-session-select` 无参数输出为准:KDE 用 `plasma`,GNOME 镜像用 `gnome`;`desktop` 是 SteamOS 写法,在 Bazzite 会报 `Unrecognized session`。
+  >
+  > **不要加 `sudo`**:该命令要连当前桌面用户的 D-Bus;`sudo` 会去找 `/run/user/0/bus` 而报 `failed to connect to ... /run/user/0/bus`。需要提权时它内部走 polkit。
 - noVNC 分辨率低属正常;切回图形会话用 `Ctrl+Alt+F1` / `F2`(以实际会话为准)。
 
 ### 7.2 确认网络
@@ -476,7 +478,7 @@ systemctl --user status gamescope-session-plus@steam.service   # active 即正�
 ```
 
 - 电视无画面:先确认线接在直通卡、电视输入源正确;仍无画面按 [PCIe直通](PCIe直通.md) §1.6 回退排查。
-- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `sudo steamos-session-select plasma`(会话名以无参数运行 `steamos-session-select` 的输出为准)。
+- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `steamos-session-select plasma`(会话名以无参数运行 `steamos-session-select` 的输出为准)。
 
 ### 9.2 在客机内找直通盘
 
@@ -645,7 +647,7 @@ ls -ld /var/mnt/games /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/st
 游戏模式下 Steam 大屏 UI 可能隐藏"手动浏览路径"入口,添加库在桌面模式完成:
 
 - Steam 电源菜单 → 切换到桌面模式;或
-- `Ctrl+Alt+F3` 进 TTY → `sudo steamos-session-select plasma`
+- `Ctrl+Alt+F3` 进 TTY → `steamos-session-select plasma`
 
 桌面画面走直通显卡(电视);noVNC 仍是黑屏,属正常。
 
@@ -728,7 +730,7 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | 客机 `lspci` 看不到直通显卡 | 宿主 `qm config` 核对 `hostpci`;冷启动 VM |
 | `glxinfo` 显示 llvmpipe / 游戏卡顿 | 软件渲染:查对应驱动(`amdgpu`/`nvidia`)、`dmesg`、客机 `nomodeset`;更新后重启 |
 | Vulkan/OpenGL 初始化失败 | 确认 Mesa/RADV 生效;`vulkaninfo` 查看详情;更新 Bazzite |
-| 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`sudo steamos-session-select plasma` |
+| 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`steamos-session-select plasma` |
 | 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `lsmod`/`sudo dmesg` 确认 xone 绑定 → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
 | 游戏盘不显示 | 宿主 `qm config` 看 `scsiN`;客机 `lsblk`;重跑 `bazzite-init.sh`(已幂等,`--skip-format`) |
 | init 拒绝挂载点 | `--mount` 不能含空白/`#`/关键路径;先 `realpath` 看实际路径;`$MOUNT` 被旧盘占用先 `umount` |
