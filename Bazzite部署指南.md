@@ -458,20 +458,25 @@ qm set <vmid> -vga std
 
 ## 9. 客机初始化
 
-### 9.1 点亮
+### 9.1 点亮与首次登录
+
+确认 §8 已成功接入、VM 处于关机状态,然后冷启动:
 
 ```bash
 qm start <vmid>
 ```
 
-电视应出现画面(gamescope 直出);noVNC 黑屏 = 正常。远程验证会话:
+- 画面应出现在电视(HDMI/DP 接 6650 XT 物理口);**noVNC 黑屏属正常**(§8 已设 `vga none`)。
+- Deck 镜像首启直接进 Steam 游戏模式;首次启动要做部署收尾,可能比日常慢 1–2 分钟。
+- SSH 应仍然可用(直通不影响网络),可远程确认会话:
 
 ```bash
 ssh <用户>@<VM-IP>
 systemctl --user status gamescope-session-plus@steam.service   # active 即正常
 ```
 
-无画面 → 先确认线/输入源 → 回退法排查(见 [PCIe直通](PCIe直通.md) §1.6)。
+- 电视无画面:先确认线接在直通卡、电视输入源正确;仍无画面按 [PCIe直通](PCIe直通.md) §1.6 回退排查。
+- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `sudo steamos-session-select desktop`。
 
 ### 9.2 在客机内找直通盘
 
@@ -482,60 +487,119 @@ lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
 ls -l /dev/disk/by-id/ | grep -v part
 ```
 
-常见结果:
-
-- `/dev/sdb` 或 `/dev/vdb`(容量约 1TB)
-- `/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1`
-
-按容量/型号认准那块 1TB 盘。
+- 常见名称:`/dev/sdb`、`/dev/vdb`,或 `/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1`。
+- 按**容量/型号**认准那块 1TB 盘,不要选 128G 的系统盘(`scsi0`);`drive-scsi1` 通常对应 `scsi1`。
+- 此时盘一般**没有文件系统**(FSTYPE 为空),属正常——下一步脚本会格式化。
+- 记下完整路径,后面 `--disk` 直接用它;如果盘上已有数据,先确认可以清空。
 
 ### 9.3 运行初始化脚本
 
+前置:已在 Bazzite 客机内,脚本在 `~/`,知道直通盘路径(§9.2),安装时创建的用户有 `sudo` 权限。
+
+**① 干跑(只读,先看计划)**
+
 ```bash
 chmod +x bazzite-init.sh
-sudo ./bazzite-init.sh --dry-run --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
-sudo ./bazzite-init.sh --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+sudo ./bazzite-init.sh --dry-run \
+  --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
 ```
 
-脚本完成:
+计划会列出:设备/父盘/容量、文件系统与是否将格式化、挂载点、属主、SteamLibrary、fstab 状态、sshd 状态、Steam 形态。**dry-run 不做任何修改。**
 
-- `--mount` 先 `realpath -m` 规范化;拒绝空白/控制字符/`#` 与 `/etc`、`/usr`、`/boot`、`/home` 等关键路径
-- ext4 格式化(必须输入大写 `YES`;`--skip-format` 跳过)→ 挂载 `/var/mnt/games`
-- fstab UUID 标记块(`nofail`)原子替换;执行前备份 `/etc/fstab.bak-<时间戳>-<pid>`;**挂载未成功会自动恢复备份**
-- 创建 `/var/mnt/games/SteamLibrary`,属主交给你的用户;会检查 `SteamLibrary/steamapps` 嵌套属主
-- **sshd 在磁盘操作前尽早启用**(缺失时只提示 `rpm-ostree install openssh-server` → 重启 → 重跑,不自动重启)
-- 仅当检测到 Flatpak Steam 时以桌面用户执行 override;原生 Steam 不需要
+**② 正式执行**
 
-安全守卫:目标是根/系统盘、已挂载、swap、LVM/RAID/加密/ZFS/bcache 时直接拒绝;系统挂载点无法解析到块设备时 fail-closed。`$MOUNT` 被旧盘占用会在格式化前拒绝。已托管盘或 `label=bazzite-games` 的盘默认不再格式化;要重来必须显式 `--force-format`(且需先 `umount`)。常用参数:
+```bash
+sudo ./bazzite-init.sh \
+  --disk /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+```
+
+执行顺序:
+
+1. **安全预检**(只读):必须是块设备;拒绝系统/根盘;拒绝已挂载、swap、LVM/RAID/加密/ZFS/bcache 占用的盘;检查挂载点是否被其他设备占用;`--mount` 先 `realpath` 规范化并拒绝系统关键路径。
+2. **检测桌面用户**:默认取 `SUDO_USER`;`sudo -i`/root shell 下自动枚举 UID 1000–59999 的桌面用户,多于一个时要求 `--user`。
+3. **sshd 尽早启用**:镜像含 `sshd.service` 就 `enable --now`;没有则打印 `rpm-ostree install openssh-server` → 重启 → 重跑的顺序,不自动重启。
+4. **格式化**(默认):`mkfs.ext4 -F -L bazzite-games`;**必须输入全大写 `YES`** 才执行,数据会清空。
+5. **写 fstab**:先备份 `/etc/fstab.bak-<时间戳>-<pid>`;用 `BEGIN/END bazzite-init` 标记块写入 `UUID=... <挂载点> ext4 defaults,nofail,x-systemd.device-timeout=10 0 2`;原子替换并 `daemon-reload`;失败自动回滚备份。
+6. **挂载 + 属主**:`mkdir -p /var/mnt/games` → `mount`;把挂载点与 `SteamLibrary` 的属主交给桌面用户;发现已有其他属主文件会提示手动 `chown -R`。
+7. **Steam 权限**:原生 Steam 不需要额外操作;仅检测到 Flatpak Steam 时,以桌面用户执行 `flatpak override --user --filesystem=/var/mnt/games`。
+8. **结果核对**:输出 `findmnt`、`ls -ld`、`df -h` 和下一步提示。
+
+**完成后核对**
+
+```bash
+findmnt -n -o SOURCE,TARGET /var/mnt/games
+ls -ld /var/mnt/games /var/mnt/games/SteamLibrary
+df -h /var/mnt/games
+grep -A2 'BEGIN bazzite-init' /etc/fstab
+```
+
+应看到:挂载源是直通盘、挂载点存在、`SteamLibrary` 属主是你的桌面用户、fstab 有 `BEGIN bazzite-init` 标记块。
+
+**常用场景**
+
+- 盘已有 ext4/xfs/btrfs(如重装系统后保留数据):`--skip-format`,只挂载 + 写 fstab(仍要一次 `Y` 确认,`--yes` 可跳过)。
+- 重装/换盘或要清空重来:`--force-format`(需先 `umount`;格式化仍要输入 `YES`)。
+- 已托管盘或 `label=bazzite-games`:默认跳过格式化;要重来必须 `--force-format`。
+- 自定义挂载点:`--mount /srv/games`(建议在 `/var/mnt`、`/mnt`、`/srv` 下)。
+- 多桌面用户/root shell:显式 `--user <名称>`。
+- 不改属主、不建 SteamLibrary:`--no-chown`。
+- 自动化:`--yes`(只跳过非破坏性确认,**格式化仍要 YES**)。
+
+**参数**
 
 | 参数 | 说明 |
 | --- | --- |
+| `--disk PATH` | 必填;客机内的整盘或分区路径(§9.2) |
 | `--mount PATH` | 挂载点,默认 `/var/mnt/games`;先 realpath 规范化 |
 | `--user NAME` | 属主用户;默认 `SUDO_USER`,否则 UID>=1000 的唯一桌面用户;多用户时必须指定 |
-| `--skip-format` | 盘已有 ext4/xfs/btrfs,仅挂载 |
+| `--skip-format` | 盘已有 ext4/xfs/btrfs,仅挂载并写 fstab |
 | `--force-format` | 重新格式化已托管/带 label 的盘(仍要 YES) |
 | `--no-chown` | 不改属主、不建 SteamLibrary |
 | `--yes` | 跳过非破坏性确认(格式化仍要 YES) |
 | `--dry-run` / `--debug` | 只读计划 / `set -x` |
 
+**失败与回滚**
+
+- 格式化后 fstab/挂载失败:cleanup 会恢复 fstab 备份;盘已是 ext4,修复后重跑请加 `--skip-format`,避免二次格式化。
+- 挂载成功但属主不对:按提示 `sudo chown -R <用户>:<组> /var/mnt/games`。
+- 常见报错:
+
+| 现象 | 处理 |
+| --- | --- |
+| `设备不存在` / `不是块设备` | 用 §9.2 的路径;先 `lsblk` 确认 |
+| `目标盘包含系统/根文件系统` | 选错盘了;按容量/型号重选,别选 128G 系统盘 |
+| `目标盘或其分区已被挂载` | `sudo umount <路径>` 后重跑 |
+| `目标盘正被用作 swap` / holder 报错 | 先解除占用;或确认盘选错 |
+| `检测到多个桌面用户` | 加 `--user <名称>` |
+| `挂载点已被其他设备占用` | `findmnt <挂载点>` 查源,先 umount 或换 `--mount` |
+| `目标没有文件系统,不能 --skip-format` | 去掉 `--skip-format` 让脚本格式化 |
+| `fstab 已有非本脚本条目挂载到...` | 手工处理旧条目后重跑 |
+| `fstab 中该挂载点的 UUID 与当前盘不一致` | 确认换盘/重格式化后加 `--force-format` |
+
 > 在 `sudo -i` 或 root shell 中运行时 `SUDO_USER` 为空,脚本会从 `getent passwd` 枚举桌面用户;有多个时**必须** `--user <名称>`,不再静默取第一个。
->
-> 如果 mkfs 之后 fstab/挂载失败,盘已经是 ext4;修复问题后重跑请加 `--skip-format`,避免二次格式化。
 
 ### 9.4 Xbox 手柄
 
-适配器已随 attach 直通。验证:
+适配器已在 §8 随 USB 直通接入。客机内验证:
 
 ```bash
-ls /sys/class/xone/        # 出现 dongle0 = 驱动正常
+lsusb -d 045e:02fe
+ls /sys/class/xone/          # 出现 dongle0 = xone 驱动已接管
+dmesg | grep -i xone | tail
 ```
 
-配对:适配器圆键 → 手柄**顶部小圆钮**(不是 logo 键)。异常时按 [Xbox直通](Xbox直通.md) §3 Linux 链路排错;Bazzite 基于 Fedora,默认启用 SELinux,固件加载失败按该文 SELinux 小节处理。
+配对:按住适配器侧面的圆键至闪烁 → 按住手柄**顶部 USB 口旁的小圆钮**(不是 logo 键)至闪烁 → 等待灯常亮。
+
+- 手柄不识别:确认 VM 配置有 `usb*: host=045e:02fe`;冷启动 VM;宿主 `lsusb` 确认适配器在位;换碱性电池/查固件。
+- Linux 链路(xone/SELinux)深度排错见 [Xbox直通](Xbox直通.md) §3。
 
 ### 9.5 显示细节(可选)
 
-- gamescope 输出分辨率随电视 EDID 自动;需强制时在 Steam 启动选项配 `gamescope -W 3840 -H 2160 -r 60 -- %command%`
-- 电视关闭后 gamescope 会话可能退出:保持电视开机,或插 **HDMI 假负载**(官方推荐做法)
+- gamescope 默认按电视 EDID 输出;需强制分辨率/刷新率时,在 Steam 游戏启动选项加:
+  `gamescope -W 3840 -H 2160 -r 60 -- %command%`
+- 电视关闭后 gamescope 会话可能退出:保持电视开机,或给 6650 XT 插 **HDMI 假负载**(官方推荐做法)。
+- 串流(Sunshine/Moonlight)同样需要电视开着或假负载,详见 §11。
+- 桌面模式分辨率在 KDE 显示设置里调;noVNC 此时仍是黑屏,属正常。
 
 ## 10. Steam 使用额外存储
 
