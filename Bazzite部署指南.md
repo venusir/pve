@@ -1,15 +1,23 @@
 # PVE 部署 Bazzite Deck 游戏虚拟机(显卡/硬盘/手柄直通)
 
-> 存档日期:2026-11-28(三阶段脚本重构版;原 Bazzite 游戏机 2026-06 部署、2026-09 退役)
+> 存档日期:2026-11-28(脚本重构 + 当日实机经验版;原 Bazzite 游戏机 2026-06 部署、2026-09 退役)
 > 适用:Proxmox VE 8.x/9.x;**KVM 全虚拟化**(非 LXC——Bazzite 是完整桌面 OS,共享宿主内核的容器无法承载,显卡独占直通亦仅 KVM 支持)
 > 示例环境:见 [README.md](README.md)(作者实测,仅参考);命令中的 GPU/音频 ID、PCI 地址与磁盘 by-id 请用 `lspci -nn` / `lsblk` 替换
 > 版本:Bazzite **Deck 游戏版**(`bazzite-deck-stable-live-amd64.iso`,gamescope 手柄优先)
 > 关联:[README.md](README.md) · [PCIe直通](PCIe直通.md) · [Xbox直通](Xbox直通.md)
 
+> **实机经验速览(2026-11-28)**
+> - **宿主**:GPU/音频必须已由 `vfio-pci` 接管;`qm start` 可能出现 `failed to reset PCI device ... trying to continue`,首次启动通常可忽略(§8.6)。
+> - **会话**:切桌面/游戏模式用 `steamos-session-select plasma|gamescope`,**不要 `sudo`**(否则报 `/run/user/0/bus`);`desktop` 是 SteamOS 写法,在 Bazzite 会报 `Unrecognized session`(§7.2)。
+> - **客机**:直通盘若原有分区(BitLocker 等),`bazzite-init.sh` 会整盘格式化,**先备份**(§9.2)。
+> - **Steam 库**:Game Mode 不提供自定义路径;无键鼠/不想切桌面时用**完整百分号编码**的 `steam://addlibraryfolder`(§10.4)。
+> - **Xbox**:新版 xone 的路径可能是 `/sys/bus/usb/drivers/xone-dongle/`,不一定是 `/sys/class/xone/`(§9.4)。
+> - **电源**:直通机不要用睡眠,用**关机**;再开用 PVE UI / `qm start` / Flirc(§11.1)。
+
 ```text
-下载镜像(§2)→ 校验与放置(§3)→ 宿主前置(§4)→ 建机(§5)
-  → noVNC 安装(§6)→ 首启/SSH(§7)→ 直通接入(§8)
-  → 客机初始化(§9)→ Steam 额外存储(§10)→ 日常/排错(§11-§13)
+下载(§2)→ 校验(§3)→ 宿主就绪(§4)→ 建机(§5)→ noVNC 安装(§6)
+  → 首启/会话/SSH(§7)→ 直通接入(§8)→ 客机初始化(§9)
+  → Steam 库(§10)→ 电源/日常(§11)→ 排错/速查(§12-§13)
 ```
 
 ---
@@ -55,7 +63,7 @@ bash bazzite-download.sh              # 输 Y 开始下载
 
 - 只使用**活动且已启用**的 ISO 存储(`pvesm status --content iso --enabled 1`,NFS/CIFS 还要求已挂载);多存储时:目标已存在于唯一存储就用它,否则只有一个活动存储才自动选,多个则要求 `--iso-store`
 - 下载到 `.part`,中断后重跑自动续传;**SHA256 是唯一接受标准**,HEAD 的 Content-Length 只用于空间/进度,不会因大小不符删除校验正确的分片
-- 目标已存在且校验通过 → 直接跳过;**`--force` 现在总是重新下载**(旧文件保留到新文件通过校验)
+- 目标已存在且校验通过 → 直接跳过;**`--force` 总是重新下载**(旧文件保留到新文件通过校验)
 - 成功后写 `<iso>.sha256` sidecar;建机自动按 sidecar 校验
 - 服务器不支持 Range/出现 416 时不会无限重试:保留分片并按 SHA 判断,失败时用 `--force` 从头下载
 - 常用参数:`--iso-store NAME`、`--dest DIR`、`--checksum-file PATH`(离线校验,必须包含匹配文件名的那一行)、`--verify-only --file PATH`、`--force`、`--yes`、`--dry-run`
@@ -109,14 +117,38 @@ ls -lh /var/lib/vz/template/iso/bazzite-deck-stable-live-amd64.iso
 
 ## 4. 宿主前置
 
-### 4.1 直通状态核对
+### 4.1 直通就绪检查(必须先过)
 
-IOMMU/VFIO 的宿主配置沿用旧配置,不重复展开;异常时回查 [PCIe直通](PCIe直通.md) §1.2。
+显卡直通前,宿主必须把 GPU/音频交给 `vfio-pci`。逐项确认:
 
 ```bash
-# 显卡/音频应已被 vfio-pci 接管(地址与 ID 以实际 lspci 为准)
-lspci -nnk | grep -A3 -iE 'VGA|Display|Audio'
+# 1) IOMMU 参数与分组
+cat /proc/cmdline | grep -oE 'intel_iommu=on|amd_iommu=on|iommu=pt'
+ls /sys/kernel/iommu_groups/ | wc -l                # >0
 
+# 2) GPU/音频当前驱动(关键)
+lspci -nnk | grep -A3 -iE 'VGA|Display|Audio'
+#    期望目标设备为 Kernel driver in use: vfio-pci
+#    若为 amdgpu/nvidia/i915,先按 PCIe直通.md §1.2 绑定
+
+# 3) vfio 模块与绑定
+lsmod | grep vfio
+ls -l /sys/bus/pci/drivers/vfio-pci/                # 应有目标设备链接
+
+# 4) 目标显卡的 IOMMU 组(地址换成实际值)
+GROUP=$(basename "$(readlink /sys/bus/pci/devices/0000:<GPU 地址>/iommu_group)")
+ls /sys/kernel/iommu_groups/$GROUP/devices/
+
+# 5) 是否被其他 VM 占用(无输出=未占用)
+grep -rn 'hostpci' /etc/pve/qemu-server/
+```
+
+- **GPU ID / 音频 ID** 取 `lspci -nn` 行尾的 `[vendor:device]`,不是中间的 `[0300]/[0403]` 类码;`hostpci`/`--gpu` 用行首的 PCI 地址(如 `03:00.0`)
+- 详细绑定步骤、AMD/Intel IOMMU 参数见 [PCIe直通.md](PCIe直通.md) §1.2
+
+### 4.2 设备与盘占用检查
+
+```bash
 # Xbox 适配器在位(旧款 VID:PID 可能是 045e:02e6)
 lsusb | grep -i 045e
 
@@ -132,11 +164,9 @@ grep -nE 'hostpci|usb[0-9]+:|scsi[0-9]+: /dev/(disk/by-id|sd|vd|nvme)' \
   /etc/pve/qemu-server/*.conf /etc/pve/nodes/*/qemu-server/*.conf 2>/dev/null
 ```
 
-若被占用:先停用对应 VM,再用 `qm set <vmid> -delete hostpci0` / `-delete usb0` / `-delete scsi1` 移除,或使用 `scripts/attach-*.sh ... detach`。设备具体被谁占用由读者自行判断。
+若被占用:先停用对应 VM,再用 `qm set <vmid> -delete hostpci0` / `-delete usb0` / `-delete scsi1` 移除,或使用 `scripts/attach-*.sh ... detach`。
 
-接入脚本也会在改动前扫描其他 VM 的配置;发现同一 GPU/音频、USB VID:PID 或直通盘已被其他 VM 引用时会直接拒绝。
-
-### 4.2 拉取脚本
+### 4.3 拉取脚本
 
 ```bash
 mkdir -p /root/scripts && cd /root/scripts
@@ -150,7 +180,7 @@ done
 chmod +x *.sh
 ```
 
-`bazzite-init.sh` 是客机内脚本;§7 会在客机内重新获取,也可从宿主 `/root/scripts/` scp 过去。
+`bazzite-init.sh` 是客机内脚本;§7.6 会在客机内重新获取,也可从宿主 `/root/scripts/` scp 过去。
 
 ## 5. 建机
 
@@ -161,7 +191,7 @@ bash bazzite-deploy.sh --dry-run    # 核对 ISO/存储/VMID/资源
 bash bazzite-deploy.sh              # 输 Y 创建
 ```
 
-创建内容:q35 + OVMF(UEFI,不预置 Secure Boot 密钥)+ host CPU 4 核 + 16G + 128G VirtIO SCSI(IO Thread)+ VirtIO 网卡 + ISO 光驱 + `ostype l26` + QEMU agent;**不挂直通设备、不用 TPM**。
+创建内容:q35 + OVMF(UEFI,不预置 Secure Boot 密钥)+ host CPU 4 核 + 16G + VirtIO SCSI(IO Thread)+ VirtIO 网卡 + ISO 光驱 + `ostype l26` + QEMU agent;**不挂直通设备、不用 TPM**。
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
@@ -196,7 +226,7 @@ qm start <vmid>
 ### 6.2 Anaconda 安装流程
 
 1. **语言 / 区域 / 键盘**:选择系统语言、时区区域与键盘布局,确认输入法可用。
-2. **安装目标 (Installation Destination)**:只勾选那块 **128G 虚拟盘**(`scsi0`)。此时直通盘还没接入,不存在选错数据盘的风险;分区方式用**自动 (Automatic)**,安装会清空该虚拟盘。
+2. **安装目标 (Installation Destination)**:只勾选那块**虚拟系统盘**(如 `scsi0`)。此时直通数据盘还没接入,不存在选错数据盘的风险;分区方式用**自动 (Automatic)**,安装会清空该虚拟盘。
 3. **用户账户**:创建用户名与密码(该用户带 `sudo` 权限;官方不建议额外启用 root 账户)。记住用户名/密码,后续 SSH 与 `bazzite-init.sh` 的 `--user` 都要用。
 4. **网络**:安装阶段可不联网(需要时再在系统内配置)。
 5. **开始安装 (Begin Installation)** → 等待进度完成 → **重启 (Reboot)**。
@@ -221,25 +251,35 @@ qm start <vmid>
 | 现象 | 处理 |
 | --- | --- |
 | 控制台断开/黑屏 | 重新打开 noVNC;确认 VM 仍在运行;安装进度不受影响 |
-| 安装器看不到磁盘 | 确认 VM 配置有 `scsi0` 且 SCSI 控制器为 VirtIO SCSI;必要时重开安装器 |
+| 安装器看不到磁盘 | 确认 VM 配置有系统盘(如 `scsi0`)且 SCSI 控制器为 VirtIO SCSI;必要时重开安装器 |
 | 分辨率低/鼠标偏移 | noVNC 的正常现象,不影响安装;装完进桌面后可调显示 |
 | 安装耗时很长 | 9GB 级镜像解压 + 首次部署,耐心等待;看 Anaconda 进度与安装详情 |
 
-## 7. 首启与 SSH
+## 7. 首启、会话切换与 SSH
 
-### 7.1 首次启动与桌面模式
+### 7.1 首次启动与 Game Mode
 
-- Deck 镜像首次启动会自动进入 **Steam 游戏模式 (gamescope)**;游戏模式需要 Steam 账户,没有账户时先切桌面模式。
-- 切桌面模式:游戏模式电源菜单 → **切换到桌面模式**;或 `Ctrl+Alt+F3` 进 TTY(noVNC 下可用控制台菜单的「发送组合键」),登录后执行:
-  ```bash
-  steamos-session-select plasma
-  ```
-  > Bazzite 的会话名以 `steamos-session-select` 无参数输出为准:KDE 用 `plasma`,GNOME 镜像用 `gnome`;`desktop` 是 SteamOS 写法,在 Bazzite 会报 `Unrecognized session`。
-  >
-  > **不要加 `sudo`**:该命令要连当前桌面用户的 D-Bus;`sudo` 会去找 `/run/user/0/bus` 而报 `failed to connect to ... /run/user/0/bus`。需要提权时它内部走 polkit。
-- noVNC 分辨率低属正常;切回图形会话用 `Ctrl+Alt+F1` / `F2`(以实际会话为准)。
+- Deck 镜像首次启动会自动进入 **Steam 游戏模式 (gamescope)**;游戏模式需要 Steam 账户。
+- 首次启动要做部署收尾,可能比日常慢 1–2 分钟;不要因为黑屏就反复重启。
+- 需要桌面或 TTY 时,按 §7.2 切换。
 
-### 7.2 确认网络
+### 7.2 桌面模式与游戏模式切换
+
+**以登录用户执行,不要加 `sudo`**:
+
+| 目标 | 命令 | 说明 |
+| --- | --- | --- |
+| 切桌面(KDE) | `steamos-session-select plasma` | GNOME 镜像用 `gnome` |
+| 回游戏模式 | `steamos-session-select gamescope` | gamescope 大屏 |
+| 列出可用会话 | `steamos-session-select` | 无参数运行,以输出为准 |
+| 进 TTY | `Ctrl+Alt+F3` | noVNC 下可用控制台菜单「发送组合键」 |
+
+- `desktop` 是 SteamOS 的写法,在 Bazzite 会报 `Unrecognized session`;用 `plasma`/`gnome`。
+- **不要 `sudo`**:该命令要连当前桌面用户的 D-Bus;`sudo` 会去找 `/run/user/0/bus` 而报 `failed to connect to ... /run/user/0/bus`。需要提权时它内部走 polkit。
+- 切回图形会话用 `Ctrl+Alt+F1` / `F2`(以实际会话为准)。
+- 游戏画面始终走直通显卡(电视);noVNC 黑屏属正常。
+
+### 7.3 确认网络
 
 ```bash
 ip -4 addr show                 # 看是否拿到 IPv4
@@ -257,9 +297,9 @@ nmcli connection show           # 连接名(通常 "Wired connection 1")
   sudo nmcli con up "Wired connection 1"
   ```
 
-### 7.3 启用 SSH
+### 7.4 启用 SSH
 
-Bazzite 内置了 SSH 配方,优先用它(在**宿主终端/桌面模式**执行,不要在 Distrobox/Toolbox 里执行):
+Bazzite 内置了 SSH 配方,优先用它(在**桌面模式终端**执行,不要在 Distrobox/Toolbox 里执行):
 
 ```bash
 ujust ssh enable        # 启用并启动 sshd,打印主机名/IP
@@ -284,9 +324,11 @@ sudo systemctl reboot
 sudo systemctl enable --now sshd
 ```
 
+> 实测:Bazzite 也可能以 `sshd.socket` 形式提供;判断“是否有 SSH”最直接的办法是看当前能否连上。`bazzite-init.sh` 已兼容 service/socket/当前 SSH 会话。
+>
 > 可选更新系统:`sudo ujust update`(或 `sudo rpm-ostree update`)。首次联网更新可能较慢,可稍后再做。
 
-### 7.4 防火墙与首次连接
+### 7.5 防火墙与首次连接
 
 ```bash
 # 客机内:确认 firewalld 放行 SSH
@@ -308,7 +350,7 @@ ssh <用户>@<VM-IP>
   - 重装/重建 VM 后 host key 变化 → `ssh-keygen -R <VM-IP>` 清掉旧记录。
 - 仅在内网使用;不要把 22 端口映射到公网。
 
-### 7.5 在客机内获取初始化脚本
+### 7.6 在客机内获取初始化脚本
 
 脚本是 ASCII 路径,可直接在客机内下载:
 
@@ -322,6 +364,34 @@ chmod +x bazzite-init.sh
 > **此处只下载,不要现在执行**:直通盘要到 §8 才接入,`--disk` 要用 §9.2 在客机内查到的路径;§9.3 才运行 `sudo ./bazzite-init.sh ...`。现在把脚本放好即可,也可以留到 §9.3 再下载。
 
 此后管理以 SSH 为主,游戏画面只走电视。
+
+### 7.7 终端里的 `]3008;...` 提示
+
+如果在 SSH 里每条命令前后看到:
+
+```text
+]3008;end=...;exit=success
+]3008;start=...;user=...;hostname=...;machineid=...;bootid=...;pid=...;cwd=...
+```
+
+这是 systemd 258+ 的 **OSC 3008** 终端上下文序列(描述当前 shell/命令上下文)。**无害**;支持该协议的终端会解析,不支持的就原样显示。
+
+关闭(客机内,重连后生效):
+
+```bash
+sudo rm -f /etc/profile.d/80-systemd-osc-context.sh
+sudo ln -sf /dev/null /etc/tmpfiles.d/20-systemd-osc-context.conf
+# 退出并重新 SSH(或 exec bash -l)
+```
+
+也可只对当前用户关闭,在 `~/.bashrc` 末尾加:
+
+```bash
+if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    __systemd_osc_context_precmdline() { :; }
+    PS0=""
+fi
+```
 
 ## 8. 接入直通(关机状态)
 
@@ -367,9 +437,16 @@ cd /root/scripts
 bash attach-all.sh --vmid <vmid> --dry-run
 ```
 
-会逐组件预检,并列出可直通的磁盘候选;不提问、不备份、不修改。
+会逐组件预检,并列出可直通的磁盘候选;不提问、不备份、不修改。典型输出:
 
-**② 交互接入**
+```text
+hostpci0 = <GPU 地址>,pcie=1,x-vga=1
+hostpci1 = <音频地址>,pcie=1(音频)
+usb0 = host=<VID:PID>,usb3=0
+[0] /dev/disk/by-id/<盘> (931.5G)
+```
+
+**② 交互接入(推荐首次)**
 
 ```bash
 bash attach-all.sh --vmid <vmid>
@@ -419,7 +496,7 @@ conf 备份位置:`/root/backup/vm-<vmid>-attach-<时间戳>-<pid>.conf`。
 | `--yes` | 全流程无提示(自动化);必须同时给 `--expect-name`;磁盘组件启用时还必须给 `--disk` |
 | `--dry-run` | 只读预检 + 计划,不备份/不修改 |
 
-### 8.6 成功标志
+### 8.6 成功标志、首次启动与 GPU reset 警告
 
 `qm config <vmid>` 应出现(新 VM 通常为):
 
@@ -433,6 +510,27 @@ startup: order=1
 ```
 
 > 索引可能因已有设备顺延(如 `hostpci2`、`usb1`、`scsi2`),地址可能带 `0000:` 前缀,以实际 `qm config` 为准。手动硬改过 `romfile=` 等 hostpci 选项时,重跑默认保留;要清掉用 `--replace-pci-options`。
+
+**首次启动**:
+
+```bash
+qm start <vmid>
+```
+
+可能看到:
+
+```text
+error writing '1' to '/sys/bus/pci/devices/0000:<GPU 地址>/reset': Inappropriate ioctl for device
+failed to reset PCI device '0000:<GPU 地址>', but trying to continue as not all devices need a reset
+```
+
+这是 QEMU 尝试 PCI function-level reset 失败后继续启动。**部分 AMD 显卡(如 Navi 23)不支持该复位方式**,首次启动通常不受影响。若 VM 启动失败或之后再次启动黑屏/卡死:
+
+1. 彻底关闭 PVE 宿主再冷启动(让 GPU 复位),然后重试;
+2. 不要连续反复 `qm start`;
+3. 需要长期解决时再评估 `vendor-reset` 等方案。
+
+启动后 noVNC 黑屏属正常(画面走直通卡)。
 
 ### 8.7 失败与回滚
 
@@ -458,6 +556,23 @@ qm set <vmid> -delete startup
 qm set <vmid> -vga std
 ```
 
+### 8.8 多显卡 / 多硬盘 / 多 USB
+
+`attach-all.sh` 每个组件每次只接一个设备;需要多个时,先用它接第一套,再用原语逐个追加:
+
+- **多显卡**:自动检测到多块 vfio 显示设备时会要求 `--gpu`。主卡用 `attach-gpu.sh`(默认 `x-vga=1`);追加第二块用:
+  ```bash
+  bash attach-gpu.sh --vmid <vmid> --gpu <地址> --no-xvga
+  # 需要音频时加 --audio-addr <地址>
+  ```
+  每块卡及音频需在独立 IOMMU 组、已 `vfio-pci` 接管、未被其他 VM 使用。
+- **多硬盘**:`attach-all` 只接受一个 `--disk`;追加盘逐个执行:
+  ```bash
+  bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/<盘>
+  ```
+  每次自动取下一个空闲 `scsiN`(`scsi0` 通常是系统盘)。客机内每块盘要单独用不同 `--mount` 运行 `bazzite-init.sh`。
+- **多 USB**:按 VID:PID 逐个执行 `attach-usb.sh --vmid <vmid> --vidpid <ID>`;相同 VID:PID 的多台设备脚本无法区分,需要手工指定 bus-port(`qm set <vmid> -usbN host=<bus-port>`)。
+
 ## 9. 客机初始化
 
 ### 9.1 点亮与首次登录
@@ -478,7 +593,7 @@ systemctl --user status gamescope-session-plus@steam.service   # active 即正�
 ```
 
 - 电视无画面:先确认线接在直通卡、电视输入源正确;仍无画面按 [PCIe直通](PCIe直通.md) §1.6 回退排查。
-- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `steamos-session-select plasma`(会话名以无参数运行 `steamos-session-select` 的输出为准)。
+- 需要桌面或 TTY:`Ctrl+Alt+F3` 进 TTY(输用户名/密码),或 `steamos-session-select plasma`(会话名以无参数运行 `steamos-session-select` 的输出为准;不要 sudo)。
 
 ### 9.2 在客机内找直通盘
 
@@ -491,8 +606,8 @@ ls -l /dev/disk/by-id/ | grep -v part
 
 - 常见名称:`/dev/sdb`、`/dev/vdb`,或 `/dev/disk/by-id/<客机内盘>`。
 - 按**容量/型号**认准直通盘,不要选系统盘(`scsi0`);具体 `scsiN` 与 by-id 的对应关系用 `lsblk` 确认。
-- 此时盘一般**没有文件系统**(FSTYPE 为空),属正常——下一步脚本会格式化。
-- 记下完整路径,后面 `--disk` 直接用它;如果盘上已有数据,先确认可以清空。
+- 此时盘可能显示旧分区或文件系统(**包括 `BitLocker`**)——下一步脚本会整盘格式化,数据全部清空;有要保留的内容先备份。
+- 记下完整路径,后面 `--disk` 直接用它。
 
 ### 9.3 运行初始化脚本
 
@@ -506,7 +621,22 @@ sudo ./bazzite-init.sh --dry-run \
   --disk /dev/disk/by-id/<客机内盘>
 ```
 
-计划会列出:设备/父盘/容量、文件系统与是否将格式化、挂载点、属主、SteamLibrary、fstab 状态、sshd 状态、Steam 形态。**dry-run 不做任何修改。**
+典型计划:
+
+```text
+设备      : /dev/disk/by-id/<客机内盘> → /dev/sdb(931.5G,类型 disk)
+文件系统  : ext4(将重新格式化,⚠️ 数据清空)
+挂载点    : /var/mnt/games
+属主      : <用户>:<用户>
+SteamLibrary: /var/mnt/games/SteamLibrary
+fstab     : 将新增托管块
+sshd      : 已安装/运行
+Steam     : 原生
+```
+
+**dry-run 不做任何修改。**
+
+> 旧版脚本可能误报 `sshd: 未安装`(只查 `sshd.service`);当前版本已兼容 service/socket/SSH 会话,以实际能否 SSH 为准。
 
 **② 正式执行**
 
@@ -519,7 +649,7 @@ sudo ./bazzite-init.sh \
 
 1. **安全预检**(只读):必须是块设备;拒绝系统/根盘;拒绝已挂载、swap、LVM/RAID/加密/ZFS/bcache 占用的盘;检查挂载点是否被其他设备占用;`--mount` 先 `realpath` 规范化并拒绝系统关键路径。
 2. **检测桌面用户**:默认取 `SUDO_USER`;`sudo -i`/root shell 下自动枚举 UID 1000–59999 的桌面用户,多于一个时要求 `--user`。
-3. **sshd 尽早启用**:镜像含 `sshd.service` 就 `enable --now`;没有则打印 `rpm-ostree install openssh-server` → 重启 → 重跑的顺序,不自动重启。
+3. **sshd 尽早启用**:镜像含 `sshd.service`/`sshd.socket` 就启用;当前 SSH 会话也视为已就绪;缺失时才打印 `rpm-ostree install openssh-server` → 重启 → 重跑的顺序。
 4. **格式化**(默认):`mkfs.ext4 -F -L bazzite-games`;**必须输入全大写 `YES`** 才执行,数据会清空。
 5. **写 fstab**:先备份 `/etc/fstab.bak-<时间戳>-<pid>`;用 `BEGIN/END bazzite-init` 标记块写入 `UUID=... <挂载点> ext4 defaults,nofail,x-systemd.device-timeout=10 0 2`;原子替换并 `daemon-reload`;失败自动回滚备份。
 6. **挂载 + 属主**:`mkdir -p /var/mnt/games` → `mount`;把挂载点与 `SteamLibrary` 的属主交给桌面用户;发现已有其他属主文件会提示手动 `chown -R`。
@@ -569,7 +699,7 @@ grep -A2 'BEGIN bazzite-init' /etc/fstab
 | 现象 | 处理 |
 | --- | --- |
 | `设备不存在` / `不是块设备` | 用 §9.2 的路径;先 `lsblk` 确认 |
-| `目标盘包含系统/根文件系统` | 选错盘了;按容量/型号重选,别选 128G 系统盘 |
+| `目标盘包含系统/根文件系统` | 选错盘了;按容量/型号重选,别选系统盘 |
 | `目标盘或其分区已被挂载` | `sudo umount <路径>` 后重跑 |
 | `目标盘正被用作 swap` / holder 报错 | 先解除占用;或确认盘选错 |
 | `检测到多个桌面用户` | 加 `--user <名称>` |
@@ -591,12 +721,26 @@ ls /sys/class/xone/ 2>/dev/null || ls /sys/bus/usb/drivers/xone-dongle/ 2>/dev/n
 sudo dmesg | grep -iE 'xone|045e' | tail -20
 ```
 
-> 不同 xone 版本路径不同:可能在 `/sys/class/xone/`(`dongle0`),也可能在 `/sys/bus/usb/drivers/xone-dongle/`。`lsusb` 能看到设备但两处都没有,查 `sudo dmesg` 的固件加载错误(见 [Xbox直通](Xbox直通.md) §3)。
+- `lsusb` 能看到设备 = USB 直通成功;
+- `xone_dongle` 已加载且 `/sys/bus/usb/drivers/xone-dongle/` 下有设备目录 = 驱动已绑定;
+- 不同 xone 版本路径不同:可能是 `/sys/class/xone/`(`dongle0`),也可能是 `/sys/bus/usb/drivers/xone-dongle/`;
+- `workqueue ... deprecated` 之类提示无害,忽略。
 
-配对:按住适配器侧面的圆键至闪烁 → 按住手柄**顶部 USB 口旁的小圆钮**(不是 logo 键)至闪烁 → 等待灯常亮。
+配对:
+
+1. 按住适配器侧面的圆键至闪烁;
+2. 按住手柄**顶部 USB 口旁的小圆钮**(不是 Xbox logo 键)至闪烁;
+3. 等待两边灯常亮。
+
+也可从 sysfs 触发配对模式:
+
+```bash
+ls /sys/bus/usb/drivers/xone-dongle/<设备>/pairing
+echo 1 | sudo tee /sys/bus/usb/drivers/xone-dongle/<设备>/pairing
+```
 
 - 手柄不识别:确认 VM 配置有 `usb*: host=045e:02fe`;冷启动 VM;宿主 `lsusb` 确认适配器在位;换碱性电池/查固件。
-- Linux 链路(xone/SELinux)深度排错见 [Xbox直通](Xbox直通.md) §3。
+- Linux 链路(xone/SELinux/固件)深度排错见 [Xbox直通](Xbox直通.md) §3。
 
 ### 9.5 显示细节(可选)
 
@@ -640,42 +784,102 @@ findmnt /var/mnt/games
 ls -ld /var/mnt/games /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
 ```
 
-若 `steamapps` 属主不是你的桌面用户,Steam 能创建库却无法写入游戏;按 §10.4 的 `chown -R` 修正。
+若 `steamapps` 属主不是你的桌面用户,Steam 能创建库却无法写入游戏;按 §10.6 的 `chown -R` 修正。
+
+**确认跑的是不是 Flatpak 版**:
+
+```bash
+flatpak ps                                  # 运行中的 Flatpak
+pgrep -af 'steam|flatpak' | head
+flatpak list --app | grep -i steam
+```
+
+- `flatpak ps` 有 `com.valvesoftware.Steam` → 当前是 Flatpak 版;
+- 进程是 `/usr/bin/steam` 或 `~/.local/share/Steam/...` → 原生版;
+- 原生版推荐;Flatpak 需要 §10.5 的授权。
 
 ### 10.2 进入桌面模式
 
-游戏模式下 Steam 大屏 UI 可能隐藏"手动浏览路径"入口,添加库在桌面模式完成:
+Game Mode 的「设置 → 存储」不提供自定义库路径,添加库建议在桌面模式完成:
 
-- Steam 电源菜单 → 切换到桌面模式;或
-- `Ctrl+Alt+F3` 进 TTY → `steamos-session-select plasma`
+- 游戏模式电源菜单 → **切换到桌面模式**;或
+- `Ctrl+Alt+F3` 进 TTY → `steamos-session-select plasma`(不要 sudo)
 
 桌面画面走直通显卡(电视);noVNC 仍是黑屏,属正常。
 
-### 10.3 添加游戏库
+### 10.3 添加游戏库(桌面 GUI)
 
 1. 打开 Steam 客户端
-2. 左上角 **Steam → 设置 → 存储**
-3. 当前盘旁点击 **+** → **"让我在另一个位置选择"**(英文界面 Add Drive / Let me choose another location)
-4. 浏览到 `/var/mnt/games/SteamLibrary`,点击 **添加**
-5. 存储列表出现新盘符即成功
+2. **Steam → 设置 → 存储空间**
+3. 页面顶部默认盘旁的 **`+`** → **“让我在另一个位置选择”**(英文 Add Drive / Let me choose another location)
+4. 文件选择器按 `Ctrl+L`,输入 `/var/mnt/games/SteamLibrary` → 选择/添加
+5. 存储列表出现新盘即成功
 
-> **没有键鼠 / 不方便切桌面**:Steam 运行中,在客机 SSH(以 `venusir`,不要 `sudo`)执行:
-> ```bash
-> mkdir -p /var/mnt/games/SteamLibrary/steamapps
-> path=/var/mnt/games/SteamLibrary
-> enc=$(printf %s "$path" | od -An -tx1 | tr -d ' \n' | sed 's/../%&/g')
-> steam "steam://addlibraryfolder/$enc"
-> ```
-> 路径必须**完整百分号编码**(未编码的绝对路径会被 Steam 静默忽略);Steam 异步更新,等 30–60 秒后验证:
-> ```bash
-> grep -n 'var/mnt/games' ~/.local/share/Steam/steamapps/libraryfolders.vdf
-> ls -ld /var/mnt/games/SteamLibrary/steamapps
-> ```
-> 实测(2026-11-28):Game Mode + 仅手柄环境下该方案成功——VDF 出现该路径、`steamapps` 创建,Game Mode 存储页可见新盘。若仍不行,用 `steam "steam://open/console"` 后在 Console 输入 `library_folder_add /var/mnt/games/SteamLibrary`。
+> 看不到 `+`:最大化 Steam 窗口,或彻底退出后重启 Steam;仅点“添加驱动器”可能只扫描挂载盘,不一定弹出自定义路径。
 
-### 10.4 回游戏模式验证
+### 10.4 无键鼠 / Game Mode 直接添加(实测可用)
 
-Steam 电源菜单 → 切换回游戏模式;库中应能看到新存储。若库不显示:
+Steam 运行中(Game Mode 下满足),从客机 SSH 以 `venusir` 执行(**不要 sudo**):
+
+```bash
+mkdir -p /var/mnt/games/SteamLibrary/steamapps
+
+path=/var/mnt/games/SteamLibrary
+enc=$(printf %s "$path" | od -An -tx1 | tr -d ' \n' | sed 's/../%&/g')
+echo "$enc"
+steam "steam://addlibraryfolder/$enc"
+```
+
+- 路径必须**完整百分号编码**;未编码的绝对路径会被 Steam 静默忽略;
+- Steam 异步更新,等 30–60 秒后验证:
+
+```bash
+grep -n 'var/mnt/games' ~/.local/share/Steam/steamapps/libraryfolders.vdf
+ls -ld /var/mnt/games/SteamLibrary/steamapps
+```
+
+实测(2026-11-28):Game Mode + 仅手柄环境下该方案成功——VDF 出现该路径、`steamapps` 创建,Game Mode 存储页可见新盘。
+
+若仍不行:
+
+1. 确认 Steam 在运行:`pgrep -af steam | head`
+2. 试 `xdg-open "steam://addlibraryfolder/$enc"`
+3. Steam Console:`steam "steam://open/console"`,在 Console 输入
+   `library_folder_add /var/mnt/games/SteamLibrary`
+4. 最后手段:完全关闭 Steam 后手改 `libraryfolders.vdf`(先备份)。
+
+### 10.5 仅当 Steam 是 Flatpak 时
+
+先确认:
+
+```bash
+flatpak list --app | grep com.valvesoftware.Steam
+```
+
+若确实安装并运行的是 Flatpak 版,以**桌面用户**执行(不要加 sudo):
+
+```bash
+flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
+flatpak kill com.valvesoftware.Steam
+flatpak run com.valvesoftware.Steam
+```
+
+验证沙盒内可见:
+
+```bash
+flatpak run --command=sh com.valvesoftware.Steam -c \
+  'ls -ld /var/mnt/games /var/mnt/games/SteamLibrary'
+```
+
+原生 Steam 不需要这一步;优先用原生版。
+
+### 10.6 回游戏模式验证
+
+```bash
+steamos-session-select gamescope      # 不要 sudo
+```
+
+库中应能看到新存储。若库不显示:
 
 ```bash
 mountpoint -q /var/mnt/games && echo mounted
@@ -686,38 +890,43 @@ grep -A2 'BEGIN bazzite-init' /etc/fstab
 - 未挂载 → `sudo mount /var/mnt/games`(检查 fstab/UUID)
 - 属主不对 → `sudo chown -R <用户>:<组> /var/mnt/games`(接管已有库时手动执行;脚本默认不递归,避免误改大目录)
 - 仍不显示 → 重启 Steam 或注销重登
+- 装个小游戏或在游戏属性里“移动安装文件夹”到新库,验证写入。
 
-### 10.5 仅当 Steam 是 Flatpak 时
-
-先确认:
-
-```bash
-flatpak list --app | grep com.valvesoftware.Steam
-```
-
-若确实安装的是 Flatpak 版,以**桌面用户**执行(不要加 sudo):
-
-```bash
-flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
-```
-
-然后重启 Steam。原生 Steam 不需要这一步。
-
-### 10.6 没有电视/键鼠时的回退
+### 10.7 没有电视/键鼠时的回退
 
 - 手柄可当键鼠:右摇杆移动、RT 左键、LT 右键、A 回车;Steam 设置 → 控制器 → 桌面配置
 - 必须用 noVNC 时:关机 → `bash attach-gpu.sh --vmid <vmid> detach` → 开机进桌面(std VGA)→ 加完库后再 `attach-all.sh` 恢复。这是旧版无电视场景的回退法,**不是常规步骤**
 - 旧文档里的 `startx` 不再是主方案;`steamos-session-select plasma` 即可
 
-## 11. 收尾与日常
+## 11. 电源、收尾与日常
+
+### 11.1 睡眠 vs 关机(直通机请选关机)
+
+| | 睡眠 (Suspend) | 关机 (Shut Down) |
+| --- | --- | --- |
+| 客机状态 | 挂起,内存保留,期望快速恢复 | 正常关机,VM 停止 |
+| 直通设备 | VM 进程仍在,GPU/USB/盘仍被占用;宿主继续耗电 | 全部释放,VM 停止 |
+| 恢复 | 直通 GPU/音频/USB 经常无法正确复位(黑屏、手柄失联、盘异常) | 下次必须冷启动;对直通最稳 |
+| 建议 | **不推荐** | **推荐** |
+
+- 直通机睡眠唤醒失败后,常需**冷启动 PVE 宿主**才能恢复 GPU;收益小、风险大。
+- Bazzite 电源菜单的「关机」只关**这台 VM**,不会关 PVE 宿主。
+- 再开:宿主在运行 → PVE UI 启动或 `qm start <vmid>`;宿主也关了 → 开机后 `startup order=1` 自动拉起。
+- 想用遥控器:见 [Flirc遥控开关机](Flirc遥控开关机.md)。
+
+### 11.2 开机自启与遥控
 
 - **开机自启**:attach 已设 `startup order=1`(宿主开机自动启动本 VM)
 - **遥控开关机**:接入宿主侧 Flirc 方案 → 通用脚本 toggle,见 [Flirc遥控开关机](Flirc遥控开关机.md)(VMID 按实际改)
 - **日常管理**:SSH 为主;游戏/画面操作在电视上(手柄)进行
-- **关机**:日常用 `qm shutdown <vmid>`;改直通配置前用 `qm stop <vmid>` 冷停
+
+### 11.3 日常维护
+
+- **关机/冷停**:日常用 `qm shutdown <vmid>`;改直通配置前用 `qm stop <vmid>`
 - **串流**:Sunshine/Moonlight 需电视开着或插假负载
 - **盘不在位**:fstab 的 `nofail` 只保证客机启动不被卡住;QEMU 启动时若直通盘缺失可能直接失败,开机前确认盘在位
 - **更新**:`sudo ujust update` 或 `sudo rpm-ostree update`;大版本更新后若 Steam 库/驱动异常,先重启再查
+- **需要 noVNC**:用 `attach-gpu.sh --vmid <vmid> detach` 回退,维护完再接入
 
 ## 12. 排错速查
 
@@ -733,30 +942,38 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 | ISO 不是 ISO9660/UDF | 文件可能截断或伪装;重新下载/上传,并用 `--verify-only` 核对 SHA |
 | VMID 被占用 | 仅建机脚本:`--vmid` 换一个;不传时 100-300 自动顺延。attach 脚本不会顺延,必须给存在的 VMID |
 | VM 名称不匹配 | 用 `--expect-name <实际名称>`;`--yes` 时必须给,避免 VMID 手误 |
-| 直通预检失败 | 未做任何修改;按预检输出修设备/挂载/VM 状态后重跑 |
+| 直通预检失败 | 未做任何修改;按预检输出修设备/挂载/VM 状态后重跑;GPU 未绑 vfio 时可先 `--skip-gpu` |
 | 直通中途失败 | attach-all 会自动恢复 conf 备份;若恢复失败退出 4,按提示 `cp -a <备份> <conf>` |
 | 设备已拔掉但要去掉直通行 | 用 conf 中原始 by-id 路径 detach,或 `attach-disk.sh --scsi-index N detach`;拒绝删除系统盘卷 |
 | 给 `/dev/sdX` 报不稳定路径 | 改用 `/dev/disk/by-id/...`;确需 sdX 时加 `--allow-unstable-devpath` |
 | GPU 已有 romfile 被保留/要去掉 | 默认保留;要清空用 `--replace-pci-options` |
 | 音频未 vfio | 按 [PCIe直通](PCIe直通.md) §1.2 让 GPU 与音频功能都绑定 `vfio-pci` |
+| `qm start` 报 `failed to reset PCI device ... trying to continue` | 部分 GPU 不支持 PCI 复位;首次启动通常可继续。若启动失败/再次启动黑屏,冷启动 PVE 宿主后重试(§8.6) |
 | noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([PCIe直通](PCIe直通.md) §1.6) |
 | 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志;驱动核对见 §9.6 |
 | 客机 `lspci` 看不到直通显卡 | 宿主 `qm config` 核对 `hostpci`;冷启动 VM |
 | `glxinfo` 显示 llvmpipe / 游戏卡顿 | 软件渲染:查对应驱动(`amdgpu`/`nvidia`)、`dmesg`、客机 `nomodeset`;更新后重启 |
 | Vulkan/OpenGL 初始化失败 | 确认 Mesa/RADV 生效;`vulkaninfo` 查看详情;更新 Bazzite |
+| `steamos-session-select` 报 `Unrecognized session` | `desktop` 是 SteamOS 写法;用 `plasma`/`gnome`,或先无参数运行列出名称(§7.2) |
+| `steamos-session-select` 报 `/run/user/0/bus` | 不要用 sudo;以当前桌面用户执行,必要时导出 `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` |
+| 终端出现 `]3008;start=...` / `]3008;end=...` | systemd OSC 3008 上下文序列,无害;按 §7.7 关闭 |
 | 游戏模式黑屏卡住 | `Ctrl+Alt+F3` 进 TTY;`steamos-session-select plasma` |
 | 手柄不识别 | 宿主 `lsusb -d 045e:02fe` → 客机 `lsmod`/`sudo dmesg` 确认 xone 绑定 → [Xbox直通](Xbox直通.md);旧款试 `045e:02e6` |
+| 客机没有 `/sys/class/xone/` | 新版 xone 可能在 `/sys/bus/usb/drivers/xone-dongle/`;看 `lsmod` 与 `dmesg`(§9.4) |
 | 游戏盘不显示 | 宿主 `qm config` 看 `scsiN`;客机 `lsblk`;重跑 `bazzite-init.sh`(已幂等,`--skip-format`) |
+| 盘上有 BitLocker/旧数据 | `bazzite-init.sh` 会整盘格式化;先备份,确认后再输入 `YES`(§9.2) |
 | init 拒绝挂载点 | `--mount` 不能含空白/`#`/关键路径;先 `realpath` 看实际路径;`$MOUNT` 被旧盘占用先 `umount` |
 | init 检测到多个桌面用户 | 加 `--user <名称>`;`sudo -i` 下尤其要注意 |
 | init 格式化后 fstab/挂载失败 | fstab 会自动回滚;盘已是 ext4,修复后重跑加 `--skip-format` |
 | init 不想再格式化 | 盘带 `label=bazzite-games` 时默认跳过;要重来用 `--force-format` |
-| Steam 库添加不了 | 确认 `findmnt /var/mnt/games`、属主;Game Mode/无键鼠时用 §10.3 的 `steam://addlibraryfolder`(**路径需百分号编码**);Flatpak Steam 才需要 override |
+| Steam 库添加不了 | 确认 `findmnt /var/mnt/games`、属主;Game Mode/无键鼠用 §10.4 的百分号编码 URL;Flatpak Steam 才需要 override |
+| Steam 存储页没有“让我在另一个位置选择” | 该入口在桌面 Steam 的 Storage `+` 菜单;Game Mode 不提供;或直接用 §10.4 的 URL 方法 |
+| 疑似 Flatpak 版 Steam | `flatpak ps` / `pgrep -af steam` / `flatpak list`;原生版优先,Flatpak 需 `flatpak override`(§10.5) |
 | 权限不足/无法写入 | `ls -ld /var/mnt/games /var/mnt/games/SteamLibrary/steamapps`;必要时手动 `chown -R` |
 | 分辨率不对 | 电视 EDID;gamescope `-W/-H` 参数(§9.5) |
 | SSH 连不上 | `systemctl status sshd`;firewalld 放行;确认 IP |
-| 脚本下载失败/语法错误 | 用 §4.2 的 `.tmp` + `bash -n` 循环重下;不要直接执行半截文件 |
-| 关机变重启/挂起异常 | 直通机勿用睡眠;彻底关机走宿主 `qm shutdown` |
+| 脚本下载失败/语法错误 | 用 §4.3 的 `.tmp` + `bash -n` 循环重下;不要直接执行半截文件 |
+| 关机变重启/挂起异常 | 直通机勿用睡眠;彻底关机走宿主 `qm shutdown`(§11.1) |
 
 ## 13. 命令速查
 
@@ -791,12 +1008,37 @@ sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘> --dry-run
 sudo ./bazzite-init.sh --disk /dev/disk/by-id/<客机内盘>
 findmnt /var/mnt/games
 ls -ld /var/mnt/games/SteamLibrary /var/mnt/games/SteamLibrary/steamapps
-# Steam 库(Game Mode/无键鼠;Steam 需在运行,勿 sudo;路径需百分号编码)
+
+# 会话切换(不要 sudo)
+steamos-session-select plasma        # 桌面
+steamos-session-select gamescope     # 游戏模式
+steamos-session-select               # 列出可用会话
+
+# Steam 库(Game Mode/无键鼠;Steam 需运行,不要 sudo;路径需百分号编码)
 path=/var/mnt/games/SteamLibrary
 enc=$(printf %s "$path" | od -An -tx1 | tr -d ' \n' | sed 's/../%&/g')
 steam "steam://addlibraryfolder/$enc"
-systemctl --user status gamescope-session-plus@steam.service
+
+# 手柄 / xone
+lsusb -d 045e:02fe
+lsmod | grep -E 'xone|xpadneo'
 ls /sys/class/xone/ 2>/dev/null || ls /sys/bus/usb/drivers/xone-dongle/
+sudo dmesg | grep -iE 'xone|045e' | tail -20
+
+# 驱动核对(客机内)
+lspci -nnk | grep -A3 -iE 'VGA|Display'
+ls -l /dev/dri/
+glxinfo -B | grep -E 'OpenGL renderer|OpenGL version'
+vulkaninfo --summary | grep -E 'driverName|deviceName'
+
+# 关闭 OSC 3008 终端提示(重连生效)
+sudo rm -f /etc/profile.d/80-systemd-osc-context.sh
+sudo ln -sf /dev/null /etc/tmpfiles.d/20-systemd-osc-context.conf
+
+# 电源(宿主)
+qm shutdown <vmid>    # 日常关机
+qm stop <vmid>        # 冷停(改直通配置前)
+qm start <vmid>       # 再开
 
 # 仅 Flatpak Steam(桌面用户,勿 sudo)
 flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
@@ -815,5 +1057,8 @@ flatpak override --user --filesystem=/var/mnt/games com.valvesoftware.Steam
 - Bazzite 安装指南(Anaconda 流程 / Secure Boot / 首启):<https://docs.bazzite.gg/General/Installation_Guide/install-guide/>
 - Bazzite FAQ(Steam 属于基础镜像):<https://docs.bazzite.gg/General/FAQ/>
 - Bazzite 官方对虚拟显示/假负载立场:<https://github.com/ublue-os/bazzite/issues/2200>
+- systemd OSC 3008 规范:<https://uapi-group.org/specifications/specs/osc_context/>
+- xone 驱动(维护分支):<https://github.com/dlundqvist/xone>
+- Steam 库路径帮助:<https://help.steampowered.com/zh-cn/faqs/view/4BD4-4528-6B2E-8327>
 - Proxmox GPU 直通排错:<https://forum.proxmox.com/threads/issues-passing-through-gpu-to-remote-gaming-vm.167641/>
 - Gamescope 参数与会话:<https://botmonster.com/self-hosting/gamescope-desktop-linux-hdr-vrr-fps-limiting-steam/>

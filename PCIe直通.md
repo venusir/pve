@@ -32,7 +32,7 @@
 # 3) 查 PCI 地址与 ID(以实测为准,别抄示例)
 lspci -nnk | grep -iE 'VGA|Audio'
 #    - PCI 地址:行首(如 03:00.0 / 03:00.1),给 --gpu / hostpci 用
-#    - GPU ID / 音频 ID:行尾的 [vendor:device](如 [1002:73ef] / [1002:ab28]),给 vfio-pci ids= 用
+#    - GPU ID / 音频 ID:行尾的 `[vendor:device]`(形如 `[vvvv:dddd]`),给 `vfio-pci ids=` 用
 #    - 不要取中间的 [0300]/[0403]:那是设备类码,不是 ID
 #    - 显卡与音频通常同地址前缀、功能 .0/.1;按地址对应,别误用主板音频
 #    示例(仅为格式说明,ID 用占位符):
