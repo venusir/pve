@@ -8,6 +8,7 @@
 
 > **实机经验速览(2026-11-28)**
 > - **宿主**:GPU/音频必须已由 `vfio-pci` 接管;`qm start` 可能出现 `failed to reset PCI device ... trying to continue`,首次启动通常可忽略(§8.6)。
+> - **HDMI 音频**:GPU 与同槽音频必须**整卡一条 `hostpci`**(地址不带 `.function`,如 `0000:03:00,pcie=1,x-vga=1`);拆成两条会让 Bazzite 客机 HDMI 无 ELD、仅剩虚拟输出(§8.6、§12)。
 > - **会话**:切桌面/游戏模式用 `steamos-session-select plasma|gamescope`,**不要 `sudo`**(否则报 `/run/user/0/bus`);`desktop` 是 SteamOS 写法,在 Bazzite 会报 `Unrecognized session`(§7.2)。
 > - **客机**:直通盘若原有分区(BitLocker 等),`bazzite-init.sh` 会整盘格式化,**先备份**(§9.2)。
 > - **Steam 库**:Game Mode 不提供自定义路径;无键鼠/不想切桌面时用**完整百分号编码**的 `steam://addlibraryfolder`(§10.4)。
@@ -35,7 +36,7 @@
 | [bazzite-download.sh](scripts/bazzite-download.sh) | PVE 宿主机 | 下载 ISO + 实时 SHA256 校验 + 断点续传 |
 | [bazzite-deploy.sh](scripts/bazzite-deploy.sh) | PVE 宿主机 | 创建 Bazzite Deck VM(q35/OVMF/无 Secure Boot/ostype l26) |
 | [bazzite-init.sh](scripts/bazzite-init.sh) | Bazzite 客机内 | 格式化/挂载直通盘、fstab、属主、sshd、Steam 权限 |
-| [attach-all.sh](scripts/attach-all.sh) | PVE 宿主机 | 显卡/音频/USB/直通盘组合接入 + `vga none` + 自启 |
+| [attach-all.sh](scripts/attach-all.sh) | PVE 宿主机 | 显卡整卡(含同槽音频)/USB/直通盘组合接入 + `vga none` + 自启 |
 
 ## 2. 下载镜像
 
@@ -143,7 +144,7 @@ ls /sys/kernel/iommu_groups/$GROUP/devices/
 grep -rn 'hostpci' /etc/pve/qemu-server/
 ```
 
-- **GPU ID / 音频 ID** 取 `lspci -nn` 行尾的 `[vendor:device]`,不是中间的 `[0300]/[0403]` 类码;`hostpci`/`--gpu` 用行首的 PCI 地址(如 `03:00.0`)
+- **GPU ID / 音频 ID** 取 `lspci -nn` 行尾的 `[vendor:device]`,不是中间的 `[0300]/[0403]` 类码;`--gpu`/`--audio-addr` 用行首的 PCI 功能地址(如 `03:00.0`);脚本合并整卡时写入的是不带 `.function` 的同槽地址(如 `0000:03:00`),不要手工拆回两条
 - 详细绑定步骤、AMD/Intel IOMMU 参数见 [PCIe直通.md](PCIe直通.md) §1.2
 
 ### 4.2 设备与盘占用检查
@@ -418,12 +419,13 @@ findmnt /dev/disk/by-id/<盘>
 
 | 组件 | 默认/自动 | 是否交互 | 指定方式 |
 | --- | --- | --- | --- |
-| GPU + 音频 | 自动检测 vfio-pci 显示设备,音频优先取同总线 `.1` | 否 | `--gpu` / `--audio-addr` / `--audio-id`(非 .1 布局) |
+| GPU + 音频 | 自动检测 vfio-pci 显示设备,音频优先取同总线 `.1`;同卡同槽**合并为一条整卡 `hostpci`**(地址不带 `.function`) | 否 | `--gpu` / `--audio-addr` / `--audio-id`(非 .1 布局) |
 | USB | 默认 Xbox 示例 `045e:02fe`,不列设备菜单 | 否 | `--vidpid`;设备不在时预检直接失败;`--skip-usb` 跳过 |
 | 直通盘 | 无默认 | **是**(未给 `--disk` 且不是 `--dry-run`/`--yes`):列出候选后输入编号 | `--disk`;`--dry-run` 只列候选;`--yes` 时必须给 `--disk` |
 | 最终确认 | 一次 `Y` | 是(除非 `--yes`) | `--yes --expect-name <VM名>` |
 
 - 自动检测到**多块** vfio 显卡/音频时,脚本会列出并要求 `--gpu` / `--audio-addr` 指定;找不到音频时只警告并仅接显卡。
+- 同卡同槽的 GPU/音频(如 `0000:03:00.0` + `0000:03:00.1`)写成一条 `0000:03:00,pcie=1...`(QEMU All Functions),让 GPU 与音频位于**同一虚拟 PCI 总线**;Linux 客机(Bazzite)的 HDA HDMI 驱动依赖这一点才能绑定音频并拿到 ELD。只有音频在另一个槽位时才单独写一条 `hostpciN`;已有旧的两条配置会在重跑时自动合并并删掉旧音频行。
 - USB **不按设备名选择**,只按 VID:PID;要接其他设备必须显式 `--vidpid`。
 - 磁盘选择发生在最终确认之前,「选择不算确认」;输入非编号会取消。
 
@@ -440,8 +442,7 @@ bash attach-all.sh --vmid <vmid> --dry-run
 会逐组件预检,并列出可直通的磁盘候选;不提问、不备份、不修改。典型输出:
 
 ```text
-hostpci0 = <GPU 地址>,pcie=1,x-vga=1
-hostpci1 = <音频地址>,pcie=1(音频)
+hostpci0 = <GPU 同槽地址,不带 .function>,pcie=1,x-vga=1(整卡:GPU + 同卡音频)
 usb0 = host=<VID:PID>,usb3=0
 [0] /dev/disk/by-id/<盘> (931.5G)
 ```
@@ -470,11 +471,11 @@ bash attach-all.sh --vmid <vmid> \
 
 **逐组件 `--dry-run` 预检** → 展示计划 → 只确认一次 → 备份 conf → 执行:
 
-- `attach-gpu.sh`:显卡 + 音频(自动检测 vfio-pci 显示设备与同总线 `.1` 音频,选空闲 `hostpciN`,默认 `x-vga=1`)
+- `attach-gpu.sh`:显卡 + 音频(自动检测 vfio-pci 显示设备与同总线 `.1` 音频;**同卡同槽合并为一条整卡 `hostpciN` 并清理旧的独立音频行**,不同槽位音频才单独一条;选空闲 `hostpciN`,默认 `x-vga=1`)
 - `attach-usb.sh`:Xbox 适配器(默认 VID:PID `045e:02fe`,`usb3=0`;已直通时显式 `--usb3` 会更新现有行)
 - `attach-disk.sh`:直通数据盘(自动选空闲 `scsiN`,整盘直通,不格式化;`/dev/sdX` 会解析为 by-id)
 - `qm set -vga none`、`qm set -startup order=1`
-- 最后用 `qm config` 核对 `hostpci*`、`usb*`、`scsi*`、`vga: none`、`startup: order=1`
+- 最后用 `qm config` 核对 `hostpci*`(整卡条目按槽位核对)、`usb*`、`scsi*`、`vga: none`、`startup: order=1`
 
 conf 备份位置:`/root/backup/vm-<vmid>-attach-<时间戳>-<pid>.conf`。
 
@@ -484,7 +485,7 @@ conf 备份位置:`/root/backup/vm-<vmid>-attach-<时间戳>-<pid>.conf`。
 | --- | --- |
 | `--disk PATH` | 直通盘;不给则交互选盘(`--yes` 时必须给) |
 | `--scsi-index N` | 指定直通盘的 scsi 索引(默认自动找空闲) |
-| `--gpu ADDR` / `--audio-addr ADDR` / `--audio-id ID` | 非默认硬件时指定;音频默认由 GPU 同总线 `.1` 推导 |
+| `--gpu ADDR` / `--audio-addr ADDR` / `--audio-id ID` | 非默认硬件时指定;音频默认由 GPU 同总线 `.1` 推导;同卡同槽会自动合并为整卡条目 |
 | `--replace-pci-options` | 重设 hostpci 时丢弃 `romfile=` 等旧选项(默认保留) |
 | `--vidpid ID` | USB 设备 VID:PID(Xbox 默认 `045e:02fe`,旧款可能是 `045e:02e6`) |
 | `--usb3` | 显式 `usb3=1`;默认 `usb3=0` |
@@ -501,15 +502,16 @@ conf 备份位置:`/root/backup/vm-<vmid>-attach-<时间戳>-<pid>.conf`。
 `qm config <vmid>` 应出现(新 VM 通常为):
 
 ```text
-hostpci0: <GPU 地址>,pcie=1,x-vga=1
-hostpci1: <音频地址>,pcie=1
+hostpci0: <GPU 同槽地址,不带 .function>,pcie=1,x-vga=1
 vga: none
 usb0: host=<VID:PID>,usb3=0
 scsi1: /dev/disk/by-id/<盘>
 startup: order=1
 ```
 
-> 索引可能因已有设备顺延(如 `hostpci2`、`usb1`、`scsi2`),地址可能带 `0000:` 前缀,以实际 `qm config` 为准。手动硬改过 `romfile=` 等 hostpci 选项时,重跑默认保留;要清掉用 `--replace-pci-options`。
+> 同卡同槽时只有**一条** `hostpci`(例:`hostpci0: 0000:03:00,pcie=1,x-vga=1`),不再有独立的音频 `hostpci1`;只有音频位于另一槽位时才会出现第二条 `hostpci1: <音频地址>,pcie=1`。索引可能因已有设备顺延(如 `hostpci2`、`usb1`、`scsi2`),地址可能带 `0000:` 前缀,以实际 `qm config` 为准。手动硬改过 `romfile=` 等 hostpci 选项时,重跑默认保留;要清掉用 `--replace-pci-options`。
+
+> **⚠️ 不要把同卡 GPU/音频拆成两条 `hostpci`**:QEMU 会把两条放进不同的虚拟 PCI 总线,Bazzite 内 `snd_hda_intel` 的 HDMI 驱动无法绑定显卡音频组件,ELD 始终无效,表现就是没有 HDMI 输出、只剩虚拟输出。旧的分离配置按 §12「HDMI 无声」条目合并后冷启动。
 
 **首次启动**:
 
@@ -531,6 +533,15 @@ failed to reset PCI device '0000:<GPU 地址>', but trying to continue as not al
 3. 需要长期解决时再评估 `vendor-reset` 等方案。
 
 启动后 noVNC 黑屏属正常(画面走直通卡)。
+
+**HDMI 音频就绪核对**(客机内,应与画面同时生效):
+
+```bash
+grep -E 'monitor_present|eld_valid' /proc/asound/card*/eld#*
+wpctl status | grep -iE 'hdmi|dp audio|sink|默认'
+```
+
+至少一个 `eld#*` 为 `monitor_present 1` + `eld_valid 1`,`wpctl status` 默认输出是 `HDMI/DP Audio Controller ... [电视名]`(不是 Dummy Output),即正常;都不可用按 §12 排查。
 
 ### 8.7 失败与回滚
 
@@ -565,7 +576,7 @@ qm set <vmid> -vga std
   bash attach-gpu.sh --vmid <vmid> --gpu <地址> --no-xvga
   # 需要音频时加 --audio-addr <地址>
   ```
-  每块卡及音频需在独立 IOMMU 组、已 `vfio-pci` 接管、未被其他 VM 使用。
+  每块卡及音频需在独立 IOMMU 组、已 `vfio-pci` 接管、未被其他 VM 使用;同卡同槽的 GPU/音频由脚本自动合并成整卡条目(同一虚拟总线),重跑会保留/更新已有条目。
 - **多硬盘**:`attach-all` 只接受一个 `--disk`;追加盘逐个执行:
   ```bash
   bash attach-disk.sh --vmid <vmid> --disk /dev/disk/by-id/<盘>
@@ -948,6 +959,7 @@ grep -A2 'BEGIN bazzite-init' /etc/fstab
 | 给 `/dev/sdX` 报不稳定路径 | 改用 `/dev/disk/by-id/...`;确需 sdX 时加 `--allow-unstable-devpath` |
 | GPU 已有 romfile 被保留/要去掉 | 默认保留;要清空用 `--replace-pci-options` |
 | 音频未 vfio | 按 [PCIe直通](PCIe直通.md) §1.2 让 GPU 与音频功能都绑定 `vfio-pci` |
+| 大屏/桌面 HDMI 无声,仅 Dummy Output(或 `wpctl` 只有虚拟输出) | 多为同卡 GPU/音频被拆成两条 `hostpci`:客机 `pactl list cards` 无可用 HDMI profile、`/proc/asound/card*/eld#*` 全 0。关机并备份 conf 后合并为整卡:`qm set <vmid> -hostpci0 '0000:03:00,pcie=1,x-vga=1' -delete hostpci1`(地址/索引按实际 `qm config` 调整),冷启动;复核 `eld_valid 1` 与 `wpctl status` 的 HDMI sink(§8.6) |
 | `qm start` 报 `failed to reset PCI device ... trying to continue` | 部分 GPU 不支持 PCI 复位;首次启动通常可继续。若启动失败/再次启动黑屏,冷启动 PVE 宿主后重试(§8.6) |
 | noVNC 黑屏 | 直通后正常!画面在电视;需要控制台时用回退法([PCIe直通](PCIe直通.md) §1.6) |
 | 电视无画面 | 线/输入源 → 回退法进系统查驱动/会话日志;驱动核对见 §9.6 |

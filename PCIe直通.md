@@ -1,7 +1,7 @@
 # PVE PCIe 直通通用指南(显卡 / 整盘 / SATA 控制器)
 
 > 通用性:与客户机系统无关(Windows / Linux 发行版均适用)
-> **脚本化**:显卡挂载/回退用 [scripts/attach-gpu.sh](scripts/attach-gpu.sh)(attach|detach;`--yes`/`--expect-name`,自动检测 vfio 显示设备,音频优先同总线 `.1`(非 .1 布局用 `--audio-id`/`--audio-addr`),保留 `romfile=` 等旧选项,detach 按 PCI 地址且设备缺失可回退);整盘挂载/移除用 [scripts/attach-disk.sh](scripts/attach-disk.sh)(attach|detach;`--yes`/`--expect-name`,自动把 `/dev/sdX` 解析为 by-id,`--dry-run` 不提问,挂载/holder/系统盘守卫;设备缺失可 `--scsi-index` detach)
+> **脚本化**:显卡挂载/回退用 [scripts/attach-gpu.sh](scripts/attach-gpu.sh)(attach|detach;`--yes`/`--expect-name`,自动检测 vfio 显示设备,音频优先同总线 `.1`(非 .1 布局用 `--audio-id`/`--audio-addr`),**同卡同槽自动合并为一条不带 `.function` 的整卡 `hostpci`** 并清理旧独立音频行,保留 `romfile=` 等旧选项,detach 按 PCI 地址且设备缺失可回退);整盘挂载/移除用 [scripts/attach-disk.sh](scripts/attach-disk.sh)(attach|detach;`--yes`/`--expect-name`,自动把 `/dev/sdX` 解析为 by-id,`--dry-run` 不提问,挂载/holder/系统盘守卫;设备缺失可 `--scsi-index` detach)
 > 示例环境:见 [README.md](README.md)(作者实测,仅参考);命令中的 GPU/音频 ID、PCI 地址与磁盘 by-id 请按 `lspci -nn` / `lsblk` 替换
 > 关联:USB 设备直通见 [Xbox直通.md](Xbox直通.md)
 >
@@ -105,22 +105,25 @@ ls -l /sys/kernel/iommu_groups/*/devices/ | grep '<GPU 地址前缀>'
 ```
 
 - **同组设备必须整体直通**(否则无法启动或设备异常)
-- 显卡 + 音频同卡常分属相邻独立组(如 10/11)——各自单设备时**可分别直通**,互不牵连
+- 显卡 + 音频同卡常分属相邻独立组(如 10/11)——各自单设备时**可分别直通**,互不牵连;但挂给**同一 VM** 时仍应写成一条不带 `.function` 的整卡 `hostpci`(见下节,Linux 客机 HDMI 音频需要二者处于同一虚拟 PCI 总线)
 - 并非所有显卡都有音频功能,音频也不一定在同总线 `.1`;以 `lspci -nn` 实际输出为准,没有音频就只直通显卡
 - 组内混入宿主设备(网卡等)时需 `pcie_acs_override=downstream`(不推荐,先换插槽)
 
 ### 1.4 挂载到虚拟机(关机状态)
 
 ```bash
-# hostpciN 用空闲槽位(attach-gpu.sh 会自动选);下面以 0/1 为例
-# 注意:hostpci 填的是 PCI 地址(如 03:00.0),不是 [vendor:device] ID
-# 显卡作为主显示(x-vga=1)直通
-qm set <vmid> -hostpci0 <GPU 地址>,pcie=1,x-vga=1
-# 仅当显卡带音频功能时再加一条(地址以 lspci 为准,不一定是 .1)
-qm set <vmid> -hostpci1 <音频地址>,pcie=1
+# hostpciN 用空闲槽位(attach-gpu.sh 会自动选);下面以 hostpci0 为例
+# 注意:hostpci 填的是 PCI 地址(如 03:00.0 或整卡槽位 03:00),不是 [vendor:device] ID
+# 同卡音频与 GPU 同槽(如 03:00.0 GPU + 03:00.1 音频)时用“整卡”条目:地址不带 .function
+# (= GUI 的 All Functions;QEMU 把整卡放进同一虚拟 PCI 总线,Linux 客机 HDMI 音频绑定/ELD 必须如此)
+qm set <vmid> -hostpci0 <GPU 同槽地址,如 0000:03:00>,pcie=1,x-vga=1
+# 只有音频位于另一个槽位(不是该 GPU 的同槽功能)时才单独加一条,地址以 lspci 为准:
+# qm set <vmid> -hostpci1 <音频地址>,pcie=1
 # 画面完全交给直通卡
 qm set <vmid> -vga none
 ```
+
+> **⚠️ 不要把同卡 GPU/音频拆成两条 `hostpci`**:PVE 会把它们放入不同的虚拟 PCI 总线,Bazzite 等 Linux 客机内 `snd_hda_intel` 的 HDMI 驱动要求 HDA 与显卡同一 bus 才绑定,拆开后 ELD 全 0、HDMI 只剩不可用 profile 与虚拟输出(Windows 客机不受此限制,但统一整卡即可)。已有分离配置的合并与验证见 [Bazzite部署指南](Bazzite部署指南.md) §8.6、§12。
 
 GUI 等价:硬件 → 添加 → PCI 设备(勾选 PCI-Express / Primary GPU / All Functions)。**⚠️ GUI 编辑框没有「启用」勾选项**,禁用设备 = 移除/重新添加。
 
@@ -135,8 +138,8 @@ GUI 等价:硬件 → 添加 → PCI 设备(勾选 PCI-Express / Primary GPU / A
 ```bash
 # 回退(等效"临时禁用显卡";hostpciN 以 qm config 实际槽位为准,也可直接用 attach-gpu.sh detach)
 qm stop <vmid> && qm set <vmid> -delete <hostpciN> && qm set <vmid> -vga std && qm start <vmid>
-# 恢复
-qm stop <vmid> && qm set <vmid> -<hostpciN> <GPU 地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+# 恢复(同卡音频一起:用同槽地址、不带 .function)
+qm stop <vmid> && qm set <vmid> -<hostpciN> <GPU 同槽地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
 ```
 
 仅摘显卡保留音频时,QEMU 报 `Cannot reset device ... depends on group N` 警告——**无害,忽略**(复位依赖同卡另一功能,不阻塞运行)。
@@ -146,6 +149,7 @@ qm stop <vmid> && qm set <vmid> -<hostpciN> <GPU 地址>,pcie=1,x-vga=1 && qm se
 | 现象 | 处理 |
 | --- | --- |
 | 直通后无画面 | 线插在直通卡物理口(非核显口);电视/显示器输入源;先装驱动再挂卡(§1.5) |
+| Linux 客机 HDMI 无声/ELD 全 0 | GPU 与同槽音频被拆成两条 `hostpci`;关机后合并为整卡条目(不带 `.function`,如 `0000:03:00,pcie=1,x-vga=1`)并 `-delete` 旧音频行,冷启动(见 Bazzite 指南 §8.6、§12) |
 | 需要回控制台 | 回退法(§1.6) |
 | 脚本报“未检测到 vfio-pci 显示设备” | 前置准备未完成,见 §1.2;或先用 `--skip-gpu` 验证其他组件 |
 | Windows 显卡 Code 43 | 驱动重装;宿主整机重启一次清复位状态;确认 Above 4G 已开 |
@@ -158,7 +162,7 @@ qm stop <vmid> && qm set <vmid> -<hostpciN> <GPU 地址>,pcie=1,x-vga=1 && qm se
 ```bash
 lspci -nnk | grep -A3 -iE 'VGA|Display'      # 确认 vfio-pci 接管
 qm config <vmid> | grep hostpci              # 确认挂载
-qm stop <vmid> && qm set <vmid> -<hostpciN> <地址>,pcie=1,x-vga=1 && qm start <vmid>
+qm stop <vmid> && qm set <vmid> -<hostpciN> <GPU 同槽地址>,pcie=1,x-vga=1 && qm start <vmid>
 ```
 
 ---

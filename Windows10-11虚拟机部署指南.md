@@ -156,21 +156,22 @@ bash /root/scripts/attach-all.sh --vmid <vmid>              # 输 Y;未给 --dis
 
 > `attach-all` 现在先做只读预检、只确认一次;自动化用 `--yes --expect-name <VM名>`(此时还必须配 `--disk`)。取消/失败/最终校验不通过会自动恢复本次 conf 备份,不会留下半配置。
 
-自动完成:显卡直通(x-vga=1,pcie=1)+ HDMI 音频 + 显示置 none + USB 设备 + 直通盘 + 开机自启。
+自动完成:显卡整卡直通(x-vga=1,pcie=1;同卡同槽的 HDMI 音频合并进同一条 `hostpci`)+ 显示置 none + USB 设备 + 直通盘 + 开机自启。
 
 **成功标志**(`qm config <vmid>`):
 
 ```text
-hostpci0: <显卡>,pcie=1,x-vga=1
-hostpci1: <音频>,pcie=1
+hostpci0: <GPU 同槽地址,不带 .function>,pcie=1,x-vga=1
 vga: none
 usb0: host=<VID:PID>...
 scsi1: /dev/disk/by-id/<盘>
 startup: order=1
 ```
 
+> 同卡音频与 GPU 同槽(如 `0000:03:00.0` + `0000:03:00.1`)合并为一条不带 `.function` 的整卡条目(如 `hostpci0: 0000:03:00,pcie=1,x-vga=1`),不再有独立的音频 `hostpci1`;只有音频位于另一槽位时才会出现第二条音频行。整卡直通让 GPU 与音频处于同一虚拟 PCI 总线,对 Windows 同样适用,也是 Linux 客机 HDMI 音频正常工作的前提。
+
 **通用化适配**:
-- 脚本自动检测 vfio 显示设备与同总线 `.1` 音频;多块显卡或特殊布局用 `--gpu <地址>` / `--audio-addr <地址>` 指定
+- 脚本自动检测 vfio 显示设备与同总线 `.1` 音频;同卡同槽自动合并为整卡条目;多块显卡或特殊布局用 `--gpu <地址>` / `--audio-addr <地址>` 指定
 - 其他 USB 设备:`qm set <vmid> -usbN host=<VID:PID>`;整盘直通:`qm set <vmid> -scsiN /dev/disk/by-id/<盘>`(详见 [PCIe直通.md](PCIe直通.md) 与 [Xbox直通.md](Xbox直通.md))
 
 **⚠️ 注意事项**:
@@ -179,9 +180,10 @@ startup: order=1
 - **PVE GUI 的 PCI 设备没有「启用」勾选**——回退 noVNC 用命令行(摘卡/恢复):
   ```bash
   qm stop <vmid> && qm set <vmid> -delete hostpci0 && qm set <vmid> -vga std && qm start <vmid>
-  qm stop <vmid> && qm set <vmid> -hostpci0 <地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+  qm stop <vmid> && qm set <vmid> -hostpci0 '<GPU 同槽地址>,pcie=1,x-vga=1' && qm set <vmid> -vga none && qm start <vmid>
   ```
-- 仅摘显卡保留音频时 QEMU 报 `Cannot reset device ... depends on group N` 警告**无害,忽略**
+  - 若仍是旧的两条分离配置,删除显卡后还需 `-delete hostpci1` 删掉音频行;按脚本新装/重跑后只有一条整卡 `hostpci0`
+- 旧式分离直通时,仅摘显卡保留音频会报 `Cannot reset device ... depends on group N` 警告,**无害,忽略**;整卡配置无此情况
 - **显卡驱动先行再挂卡**:趁显卡未挂(noVNC 状态)先把对应厂商驱动(AMD / NVIDIA / Intel)装好,首次点亮容错最高
 
 ## 8. 点亮画面与 Windows 收尾
@@ -236,7 +238,7 @@ qm set <vmid> -delete ide0
 
 # 回退/恢复直通
 qm stop <vmid> && qm set <vmid> -delete hostpci0 && qm set <vmid> -vga std && qm start <vmid>
-qm stop <vmid> && qm set <vmid> -hostpci0 <地址>,pcie=1,x-vga=1 && qm set <vmid> -vga none && qm start <vmid>
+qm stop <vmid> && qm set <vmid> -hostpci0 '<GPU 同槽地址>,pcie=1,x-vga=1' && qm set <vmid> -vga none && qm start <vmid>
 
 # USB / 盘直通(关机状态)
 qm set <vmid> -usb0 host=<VID:PID>

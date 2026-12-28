@@ -15,7 +15,7 @@ PVE(Proxmox VE)平台相关的个人笔记与一键脚本:宿主直通(PCIe 显�
 | 部署 Windows 10/11 | [Windows10-11虚拟机部署指南.md](Windows10-11虚拟机部署指南.md)(脚本建机 / Web 界面建机) |
 | 部署 Bazzite Deck 游戏机 | [Bazzite部署指南.md](Bazzite部署指南.md)(下载 → 校验 → 建机 → 安装 → 直通 → Steam 库) |
 | 遥控开关虚拟机 | [Flirc遥控开关机.md](Flirc遥控开关机.md)(Flirc → triggerhappy → PVE API) |
-| 组合接入直通设备 | [scripts/attach-all.sh](scripts/attach-all.sh)(显卡 + 音频 + USB + 盘 + 自启) |
+| 组合接入直通设备 | [scripts/attach-all.sh](scripts/attach-all.sh)(显卡整卡含同槽音频 + USB + 盘 + 自启) |
 
 通用流程:**宿主机准备 → 建机脚本(不挂直通)→ noVNC 安装系统 → 关机后 `attach-all.sh` 接入 → 冷启动生效**。
 
@@ -46,8 +46,8 @@ PVE(Proxmox VE)平台相关的个人笔记与一键脚本:宿主直通(PCIe 显�
 
 | 脚本 | 用途 |
 | --- | --- |
-| [attach-all.sh](scripts/attach-all.sh) | 直通组合接入:显卡 + 音频 + USB + 直通盘 + `vga none` + 开机自启;预检 + 失败自动回滚 |
-| [attach-gpu.sh](scripts/attach-gpu.sh) | GPU / 音频 attach / detach 原语 |
+| [attach-all.sh](scripts/attach-all.sh) | 直通组合接入:显卡整卡(同槽音频自动合并)+ USB + 直通盘 + `vga none` + 开机自启;预检 + 失败自动回滚 |
+| [attach-gpu.sh](scripts/attach-gpu.sh) | GPU / 音频 attach / detach 原语;同卡同槽合并为整卡 `hostpci`(不带 `.function`),detach 兼容整卡条目 |
 | [attach-usb.sh](scripts/attach-usb.sh) | USB 设备(VID:PID)attach / detach 原语 |
 | [attach-disk.sh](scripts/attach-disk.sh) | 整盘(by-id)attach / detach 原语 |
 | [bazzite-download.sh](scripts/bazzite-download.sh) | Bazzite Deck ISO 下载 + 实时 SHA256 校验(断点续传) |

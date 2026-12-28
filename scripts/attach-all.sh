@@ -20,6 +20,10 @@
 #   ./attach-all.sh --vmid 200 --gpu <GPU 地址> --audio-addr <音频地址>
 #   ./attach-all.sh --vmid 200 --audio-id <音频 PCI ID>   # 非 .1 布局时按 ID 搜索
 #
+# 说明:同卡同槽(GPU .0 + 音频 .1)由 attach-gpu.sh 合并为一条整卡 hostpci,
+#      不带 .function,保证客机里 GPU 与 HDA 在同一虚拟 PCI 总线
+#      (Linux 客机 HDMI 音频绑定与 ELD 需要;分开两条会导致 Bazzite 无声)。
+#
 # 回退用各原语 detach(本脚本只负责接入):
 #   attach-gpu.sh --vmid 200 detach
 #   attach-usb.sh --vmid 200 --vidpid 045e:02fe detach
@@ -322,7 +326,23 @@ CONFIG=$(qm config "$VMID" 2>/dev/null || true)
 PROBLEMS=()
 if [[ $SKIP_GPU -eq 0 ]]; then
     grep -qE '^hostpci[0-9]+:' <<< "$CONFIG" || PROBLEMS+=("没有 hostpci 直通行")
-    [[ -n "$GPU_ADDR" ]] && { grep -qF "$GPU_ADDR" <<< "$CONFIG" || PROBLEMS+=("未找到 GPU $GPU_ADDR"); }
+    if [[ -n "$GPU_ADDR" ]]; then
+        # 整卡条目不带 .function(0000:03:00),按槽位比对,兼容旧的 function 条目
+        GPU_SLOT_NORM=$(printf '%s' "$GPU_ADDR" | tr 'A-F' 'a-f')
+        GPU_SLOT_NORM="${GPU_SLOT_NORM#0000:}"
+        GPU_SLOT_NORM="${GPU_SLOT_NORM%.*}"
+        FOUND_GPU=0
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            entry=${line#*: }
+            entry=${entry%%,*}
+            entry=$(printf '%s' "$entry" | tr 'A-F' 'a-f')
+            entry="${entry#0000:}"
+            entry="${entry%.*}"
+            [[ "$entry" == "$GPU_SLOT_NORM" ]] && FOUND_GPU=1
+        done < <(grep -E '^hostpci[0-9]+:' <<< "$CONFIG" || true)
+        [[ $FOUND_GPU -eq 1 ]] || PROBLEMS+=("未找到 GPU $GPU_ADDR(或其整卡条目)")
+    fi
     [[ $XVGA -eq 1 ]] && { grep -q 'x-vga=1' <<< "$CONFIG" || PROBLEMS+=("缺少 x-vga=1"); }
 fi
 if [[ $SKIP_USB -eq 0 ]]; then

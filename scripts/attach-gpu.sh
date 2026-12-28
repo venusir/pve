@@ -2,7 +2,13 @@
 # =============================================================================
 # attach-gpu.sh —— GPU 直通原语脚本(attach|detach)
 #
-# attach: 自动检测 vfio-pci 接管的显示设备 + 同总线音频;写入空闲 hostpciN
+# attach: 自动检测 vfio-pci 接管的显示设备 + 同总线音频;
+#         同卡同槽(如 GPU 03:00.0 + 音频 03:00.1)合并为一条“全部功能”
+#         hostpciN(写成 0000:03:00,pcie=1,x-vga=1,不带 .function)。
+#         原因:分开两条会让 QEMU 把 GPU 与音频放到不同虚拟 PCI 总线,
+#         Linux 客机的 HDA HDMI 驱动(match_bound_vga)要求两者同一 bus
+#         才能绑定并拿到 ELD;否则 Bazzite 等客机 HDMI 无声,仅剩虚拟输出。
+#         不同槽位的音频才单独写 hostpciN。
 #         保留已有行里的 romfile= 等未知选项(除非 --replace-pci-options)
 # detach: 按 PCI 地址移除直通行(设备缺失时可用 conf 中 x-vga=1 回退)
 # 通用直通细节与排错见 PCIe直通.md
@@ -98,12 +104,42 @@ fi
 
 # ---- PCI 工具函数 -----------------------------------------------------------
 norm_bdf() {
-    local b="$1"
-    if [[ "$b" =~ ^[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]]; then
+    local b
+    b=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+    if [[ "$b" =~ ^[0-9a-f]{2}:[0-9a-f]{2}(\.[0-9a-f])?$ ]]; then
         printf '0000:%s' "$b"
     else
         printf '%s' "$b"
     fi
+}
+
+is_slot_only() {
+    [[ "$1" =~ ^([0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}$ ]]
+}
+
+slot_of() {
+    local n
+    n=$(norm_bdf "$1")
+    printf '%s' "${n%.*}"
+}
+
+# 判断配置里的地址条目是否命中目标功能:
+# 不带 .function 的整卡条目覆盖该槽位的所有功能。
+addr_matches() {
+    local entry target
+    entry=$(norm_bdf "$1")
+    target=$(norm_bdf "$2")
+    if is_slot_only "$entry"; then
+        [[ "$(slot_of "$target")" == "$entry" ]]
+    else
+        [[ "$entry" == "$target" ]]
+    fi
+}
+
+line_entry_norm() {
+    local v="${1#*: }"
+    v="${v%%,*}"
+    norm_bdf "$v"
 }
 
 is_vfio() {
@@ -191,9 +227,8 @@ find_pci_line() {
     want=$(norm_bdf "$addr")
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        val=${line#*: }
-        val=${val%%,*}
-        [[ "$(norm_bdf "$val")" == "$want" ]] && { echo "$line"; return 0; }
+        val=$(line_entry_norm "$line")
+        addr_matches "$val" "$want" && { echo "$line"; return 0; }
     done < <(grep -E '^hostpci[0-9]+:' "$CONF" 2>/dev/null || true)
     return 1
 }
@@ -206,13 +241,31 @@ pci_lines_matching() {
     [[ -n "$AUDIO_ADDR" ]] && audio_norm=$(norm_bdf "$AUDIO_ADDR")
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        val=${line#*: }
-        val=${val%%,*}
-        val=$(norm_bdf "$val")
-        if [[ "$val" == "$gpu_norm" || ( -n "$audio_norm" && "$val" == "$audio_norm" ) ]]; then
+        val=$(line_entry_norm "$line")
+        if addr_matches "$val" "$gpu_norm"; then
+            echo "$line"
+            continue
+        fi
+        if [[ -n "$audio_norm" ]] && addr_matches "$val" "$audio_norm"; then
             echo "$line"
         fi
     done < <(grep -E '^hostpci[0-9]+:' "$CONF" 2>/dev/null || true)
+}
+
+# 输出使用同一 PCI 槽位的所有 hostpci 行(含不带 .function 的整卡条目)
+slot_lines_matching() {
+    local slot="$1" line val
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        val=$(line_entry_norm "$line")
+        [[ "$(slot_of "$val")" == "$slot" ]] && echo "$line"
+    done < <(grep -E '^hostpci[0-9]+:' "$CONF" 2>/dev/null || true)
+}
+
+next_free_pci_key() {
+    local idx="${1:-0}"
+    while grep -qE "^hostpci${idx}:" "$CONF"; do idx=$((idx + 1)); done
+    printf 'hostpci%s' "$idx"
 }
 
 check_other_vms() {
@@ -229,10 +282,11 @@ check_other_vms() {
         seen[$other_real]=1
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
-            val=${line#*: }
-            val=${val%%,*}
-            val=$(norm_bdf "$val")
-            if [[ "$val" == "$target_norm" || ( -n "$audio_norm" && "$val" == "$audio_norm" ) ]]; then
+            val=$(line_entry_norm "$line")
+            if addr_matches "$val" "$target_norm"; then
+                die "显卡/音频已被其他 VM 使用: $other(先停用并移除其 hostpci)"
+            fi
+            if [[ -n "$audio_norm" ]] && addr_matches "$val" "$audio_norm"; then
                 die "显卡/音频已被其他 VM 使用: $other(先停用并移除其 hostpci)"
             fi
         done < <(grep -E '^hostpci[0-9]+:' "$other" 2>/dev/null || true)
@@ -251,6 +305,20 @@ preserve_pci_opts() {
     echo "$out"
 }
 
+append_preserved_opts() {
+    local current="$1" extra="$2" p
+    [[ -z "$extra" ]] && { printf '%s' "$current"; return 0; }
+    IFS=',' read -ra parts <<< "$extra"
+    for p in "${parts[@]}"; do
+        [[ -z "$p" ]] && continue
+        case ",$current," in
+            *",$p,"*) ;;
+            *) current+="${current:+,}$p" ;;
+        esac
+    done
+    printf '%s' "$current"
+}
+
 backup_conf() {
     mkdir -p /root/backup
     BACKUP="/root/backup/vm-$VMID-gpu-$(date +%Y%m%d-%H%M%S)-$$.conf"
@@ -267,51 +335,102 @@ if [[ "$ACTION" == "attach" ]]; then
 
     XVGA_OPT=""
     [[ $XVGA -eq 1 ]] && XVGA_OPT=",x-vga=1"
+    GPU_NORM=$(norm_bdf "$GPU_ADDR")
+    AUDIO_NORM=""
+    [[ -n "$AUDIO_ADDR" ]] && AUDIO_NORM=$(norm_bdf "$AUDIO_ADDR")
+    MERGE_ALL=0
+    if [[ -n "$AUDIO_NORM" && "$(slot_of "$GPU_NORM")" == "$(slot_of "$AUDIO_NORM")" ]]; then
+        MERGE_ALL=1
+    fi
+
     GPU_PRESERVED=""
     AUDIO_PRESERVED=""
     GPU_KEY=""
     AUDIO_KEY=""
+    DELETE_KEYS=()
 
-    GPU_LINE=$(find_pci_line "$GPU_ADDR" || true)
-    if [[ -n "$GPU_LINE" ]]; then
-        GPU_KEY=${GPU_LINE%%:*}
-        [[ $REPLACE_OPTS -eq 0 ]] && GPU_PRESERVED=$(preserve_pci_opts "${GPU_LINE#*: }")
-        info "显卡已在 $GPU_KEY,按本次参数更新"
-    else
-        GPU_IDX=0
-        while grep -qE "^hostpci${GPU_IDX}:" "$CONF"; do GPU_IDX=$((GPU_IDX + 1)); done
-        GPU_KEY="hostpci${GPU_IDX}"
-    fi
-    GPU_VALUE="$GPU_ADDR,pcie=1$XVGA_OPT${GPU_PRESERVED:+,$GPU_PRESERVED}"
-
-    if [[ -n "$AUDIO_ADDR" ]]; then
-        AUDIO_LINE=$(find_pci_line "$AUDIO_ADDR" || true)
-        if [[ -n "$AUDIO_LINE" ]]; then
-            AUDIO_KEY=${AUDIO_LINE%%:*}
-            [[ $REPLACE_OPTS -eq 0 ]] && AUDIO_PRESERVED=$(preserve_pci_opts "${AUDIO_LINE#*: }")
-            info "音频已在 $AUDIO_KEY,按本次参数更新"
+    if [[ $MERGE_ALL -eq 1 ]]; then
+        # 同卡同槽:写一条不带 .function 的整卡 hostpci,并清理旧的独立功能行
+        SLOT=$(slot_of "$GPU_NORM")
+        CARD_LINES=()
+        mapfile -t CARD_LINES < <(slot_lines_matching "$SLOT")
+        if [[ ${#CARD_LINES[@]} -gt 0 ]]; then
+            GPU_KEY=${CARD_LINES[0]%%:*}
+            info "整卡已在 $GPU_KEY,按本次参数更新"
         else
-            AUDIO_IDX=$(( ${GPU_KEY#hostpci} + 1 ))
-            while grep -qE "^hostpci${AUDIO_IDX}:" "$CONF"; do AUDIO_IDX=$((AUDIO_IDX + 1)); done
-            AUDIO_KEY="hostpci${AUDIO_IDX}"
+            GPU_KEY=$(next_free_pci_key 0)
+        fi
+        if [[ ${#CARD_LINES[@]} -gt 0 ]]; then
+            for line in "${CARD_LINES[@]}"; do
+                key=${line%%:*}
+                [[ "$key" == "$GPU_KEY" ]] && continue
+                DELETE_KEYS+=("$key")
+            done
+            if [[ $REPLACE_OPTS -eq 0 ]]; then
+                for line in "${CARD_LINES[@]}"; do
+                    p=$(preserve_pci_opts "${line#*: }")
+                    GPU_PRESERVED=$(append_preserved_opts "$GPU_PRESERVED" "$p")
+                done
+            fi
+        fi
+        GPU_VALUE="${SLOT},pcie=1${XVGA_OPT}${GPU_PRESERVED:+,$GPU_PRESERVED}"
+    else
+        GPU_LINE=$(find_pci_line "$GPU_ADDR" || true)
+        if [[ -n "$GPU_LINE" ]]; then
+            GPU_KEY=${GPU_LINE%%:*}
+            [[ $REPLACE_OPTS -eq 0 ]] && GPU_PRESERVED=$(preserve_pci_opts "${GPU_LINE#*: }")
+            info "显卡已在 $GPU_KEY,按本次参数更新"
+        else
+            GPU_KEY=$(next_free_pci_key 0)
+        fi
+        GPU_VALUE="${GPU_ADDR},pcie=1${XVGA_OPT}${GPU_PRESERVED:+,$GPU_PRESERVED}"
+
+        if [[ -n "$AUDIO_ADDR" ]]; then
+            AUDIO_LINE=$(find_pci_line "$AUDIO_ADDR" || true)
+            if [[ -n "$AUDIO_LINE" ]]; then
+                AUDIO_KEY=${AUDIO_LINE%%:*}
+                [[ $REPLACE_OPTS -eq 0 ]] && AUDIO_PRESERVED=$(preserve_pci_opts "${AUDIO_LINE#*: }")
+                info "音频已在 $AUDIO_KEY,按本次参数更新"
+            else
+                AUDIO_KEY=$(next_free_pci_key $(( ${GPU_KEY#hostpci} + 1 )))
+            fi
+            AUDIO_VALUE="${AUDIO_ADDR},pcie=1${AUDIO_PRESERVED:+,$AUDIO_PRESERVED}"
         fi
     fi
-    AUDIO_VALUE="${AUDIO_ADDR},pcie=1${AUDIO_PRESERVED:+,$AUDIO_PRESERVED}"
 
     echo "将执行:"
-    echo "  $GPU_KEY = $GPU_VALUE"
-    [[ -n "$AUDIO_KEY" ]] && echo "  $AUDIO_KEY = $AUDIO_VALUE(音频)" || echo "  (未检测到音频功能,跳过)"
+    if [[ $MERGE_ALL -eq 1 ]]; then
+        echo "  $GPU_KEY = $GPU_VALUE(整卡:GPU + 同卡音频,同一虚拟 PCI 总线)"
+        if [[ ${#DELETE_KEYS[@]} -gt 0 ]]; then
+            for key in "${DELETE_KEYS[@]}"; do
+                echo "  -delete $key(合并进整卡)"
+            done
+        fi
+    else
+        echo "  $GPU_KEY = $GPU_VALUE"
+        if [[ -n "$AUDIO_KEY" ]]; then
+            echo "  $AUDIO_KEY = $AUDIO_VALUE(音频)"
+        else
+            echo "  (未检测到音频功能,跳过)"
+        fi
+    fi
     [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
     confirm "确认接入显卡?" || { echo "已取消。"; exit 2; }
     backup_conf
-    if [[ -n "$AUDIO_KEY" ]]; then
+    if [[ $MERGE_ALL -eq 1 ]]; then
+        QM_ARGS=(set "$VMID" "-$GPU_KEY" "$GPU_VALUE")
+        for key in "${DELETE_KEYS[@]}"; do QM_ARGS+=(-delete "$key"); done
+        qm "${QM_ARGS[@]}" || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
+        log "显卡直通完成($GPU_KEY 整卡,清理旧行: ${DELETE_KEYS[*]:-无})。建议将显示置 none(attach-all 或 qm set -vga none)"
+    elif [[ -n "$AUDIO_KEY" ]]; then
         qm set "$VMID" "-$GPU_KEY" "$GPU_VALUE" "-$AUDIO_KEY" "$AUDIO_VALUE" \
             || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
+        log "显卡直通完成($GPU_KEY, $AUDIO_KEY)。建议将显示置 none(attach-all 或 qm set -vga none)"
     else
         qm set "$VMID" "-$GPU_KEY" "$GPU_VALUE" \
             || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
+        log "显卡直通完成($GPU_KEY)。建议将显示置 none(attach-all 或 qm set -vga none)"
     fi
-    log "显卡直通完成($GPU_KEY${AUDIO_KEY:+, $AUDIO_KEY})。建议将显示置 none(attach-all 或 qm set -vga none)"
     exit 0
 fi
 
