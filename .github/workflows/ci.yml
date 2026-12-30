@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Bash syntax check
+        run: |
+          for f in scripts/*.sh scripts/lib/*.sh tests/run-tests.sh; do
+            bash -n "$f"
+          done
+
+      - name: ShellCheck (warnings)
+        run: shellcheck -S warning scripts/*.sh scripts/lib/*.sh tests/run-tests.sh
+
+      - name: Tests (with root integration cases)
+        run: sudo -E env "PATH=$PATH" bash tests/run-tests.sh

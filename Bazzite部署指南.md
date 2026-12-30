@@ -43,13 +43,15 @@
 ### 2.1 在 PVE 宿主机直接下载(推荐)
 
 ```bash
-mkdir -p /root/scripts && cd /root/scripts
-curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
-  -o bazzite-download.sh.tmp \
-  "https://raw.githubusercontent.com/venusir/pve/main/scripts/bazzite-download.sh" \
-  && bash -n bazzite-download.sh.tmp \
-  && mv -f bazzite-download.sh.tmp bazzite-download.sh \
-  && chmod +x bazzite-download.sh
+mkdir -p /root/scripts/lib && cd /root/scripts
+for f in lib/common.sh lib/store.sh bazzite-download.sh; do
+  curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
+    -o "$f.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$f" \
+    || { echo "下载失败: $f"; break; }
+  bash -n "$f.tmp" || { echo "脚本语法错误: $f"; break; }
+  mv -f "$f.tmp" "$f"
+done
+chmod +x bazzite-download.sh
 
 bash bazzite-download.sh --dry-run    # 看 URL/校验源/活动存储/空间
 bash bazzite-download.sh              # 输 Y 开始下载
@@ -170,15 +172,17 @@ grep -nE 'hostpci|usb[0-9]+:|scsi[0-9]+: /dev/(disk/by-id|sd|vd|nvme)' \
 ### 4.3 拉取脚本
 
 ```bash
-mkdir -p /root/scripts && cd /root/scripts
-for s in bazzite-download bazzite-deploy bazzite-init attach-gpu attach-usb attach-disk attach-all; do
+mkdir -p /root/scripts/lib && cd /root/scripts
+for f in lib/common.sh lib/pci.sh lib/store.sh \
+         bazzite-download.sh bazzite-deploy.sh bazzite-init.sh \
+         attach-gpu.sh attach-usb.sh attach-disk.sh attach-all.sh; do
   curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
-    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$s.sh" \
-    || { echo "下载失败: $s"; break; }
-  bash -n "$s.sh.tmp" || { echo "脚本语法错误: $s"; break; }
-  mv -f "$s.sh.tmp" "$s.sh"
+    -o "$f.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$f" \
+    || { echo "下载失败: $f"; break; }
+  bash -n "$f.tmp" || { echo "脚本语法错误: $f"; break; }
+  mv -f "$f.tmp" "$f"
 done
-chmod +x *.sh
+chmod +x /root/scripts/*.sh
 ```
 
 `bazzite-init.sh` 是客机内脚本;§7.6 会在客机内重新获取,也可从宿主 `/root/scripts/` scp 过去。

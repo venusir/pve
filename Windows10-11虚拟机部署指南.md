@@ -138,15 +138,16 @@ grep -c storage.cfg win11-htpc-deploy.sh        # ≥1 为新版(attach-all 家�
 > 脚本获取(宿主 `/root/scripts`,原子替换 + 语法检查):
 
 ```bash
-mkdir -p /root/scripts && cd /root/scripts
-for s in attach-gpu attach-usb attach-disk attach-all; do
+mkdir -p /root/scripts/lib && cd /root/scripts
+for f in lib/common.sh lib/pci.sh \
+         attach-gpu.sh attach-usb.sh attach-disk.sh attach-all.sh; do
   curl -fL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 300 \
-    -o "$s.sh.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$s.sh" \
-    || { echo "下载失败: $s"; break; }
-  bash -n "$s.sh.tmp" || { echo "脚本语法错误: $s"; break; }
-  mv -f "$s.sh.tmp" "$s.sh"
+    -o "$f.tmp" "https://raw.githubusercontent.com/venusir/pve/main/scripts/$f" \
+    || { echo "下载失败: $f"; break; }
+  bash -n "$f.tmp" || { echo "脚本语法错误: $f"; break; }
+  mv -f "$f.tmp" "$f"
 done
-chmod +x *.sh
+chmod +x /root/scripts/*.sh
 ```
 
 ```bash
