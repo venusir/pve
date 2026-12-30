@@ -44,7 +44,7 @@
 | 1 | 确认 VMID / 节点名 | 宿主 | `qm list`、`hostname -s` |
 | 2 | Flirc 映射 + triggerhappy | Windows / 宿主 | 一次性准备 |
 | 3 | 创建最小权限 Token | 宿主 / Web UI | 用户与 Token **都要授权** |
-| 4 | 部署开关机脚本 | 宿主 | 改 `VM_ID`、`SECRET` |
+| 4 | 部署开关机脚本 | 宿主 | 装脚本,写 `/etc/flirc-remote-power.conf`(600) |
 | 5 | 配置按键规则 | 宿主 | 单键 toggle |
 | 6 | 分层验证 | 宿主 / 遥控器 | 键码 → thd 冒烟 → API → 脚本 → 遥控 |
 
@@ -238,106 +238,35 @@ curl -sS -k \
 
 ## 6. 部署开关机脚本
 
-```bash
-nano /usr/local/bin/flirc-remote-power.sh
-```
+脚本已独立存放在仓库 `scripts/flirc-remote-power.sh`,**Secret 不再写进脚本**,而是放在 root 600 的配置文件里。
 
-粘贴(只改 `SECRET`;VMID 不是 100 时一并改 `VM_ID`):
+### 6.1 安装脚本
 
-```bash
-#!/usr/bin/env bash
-# flirc-remote-power.sh —— PVE 遥控开关机(triggerhappy 调用)
-# 用法:flirc-remote-power.sh [start|stop|toggle|status]   默认 toggle
-# 动作:start=启动,stop=ACPI 优雅关机,toggle=按当前状态切换,status=打印状态
-# ===== 配置区(按实际修改) =====
-VM_ID="100"                                    # 目标虚拟机 ID(qm list)
-PVE_HOST="127.0.0.1"                           # API 地址(脚本在宿主上运行)
-NODE_NAME="$(hostname -s)"                     # PVE 节点名(单节点=主机名)
-TOKEN_ID="flirc@pve!remote"                    # API Token ID
-SECRET="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"  # API Token Secret
-LOG_FILE="/var/log/flirc-power.log"
-# ==============================
-
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-API_URL="https://$PVE_HOST:8006/api2/json/nodes/$NODE_NAME/qemu/$VM_ID"
-AUTH="PVEAPIToken=$TOKEN_ID=$SECRET"
-
-log() { echo "$(date '+%F %T') [$1] $2" >> "$LOG_FILE"; }
-
-# 调用 API:结果放在全局 API_CODE / API_BODY
-api() {   # $1=GET|POST  $2=status/current 等相对路径
-    local method="$1" path="$2" tmp
-    tmp=$(mktemp) || { API_CODE="000"; API_BODY="mktemp 失败"; return; }
-    API_CODE=$(curl --silent --show-error --insecure \
-        --connect-timeout 5 --max-time 20 \
-        --request "$method" \
-        --header "Authorization: $AUTH" \
-        --output "$tmp" --write-out '%{http_code}' \
-        "$API_URL/$path")
-    API_BODY=$(cat "$tmp")
-    rm -f "$tmp"
-}
-
-current_state() {
-    local state
-    api GET status/current
-    if [ "$API_CODE" != "200" ]; then
-        log ERROR "查询状态失败 HTTP $API_CODE:$API_BODY"
-        echo "未知"
-        return
-    fi
-    state=$(printf '%s' "$API_BODY" | grep -o '"status":"[a-z]*"' | head -n1 | cut -d'"' -f4)
-    echo "${state:-未知}"
-}
-
-do_action() {   # $1=start|shutdown  $2=中文动作名
-    api POST "status/$1"
-    if [ "$API_CODE" = "200" ]; then
-        log INFO "$2 已提交:$API_BODY"
-    else
-        log ERROR "$2 失败 HTTP $API_CODE:$API_BODY"
-        return 1
-    fi
-}
-
-ACTION="${1:-toggle}"
-case "$ACTION" in
-    start|stop|toggle|status) ;;
-    *) echo "用法:$0 [start|stop|toggle|status]"; exit 1;;
-esac
-
-# 同一时间只允许一个动作实例,避免连按并发
-if [ "$ACTION" != "status" ]; then
-    exec 9>/run/flirc-remote-power.lock
-    if ! flock -n 9; then
-        log WARN "已有实例在运行,忽略本次触发"
-        exit 0
-    fi
-fi
-
-STATE=$(current_state)
-
-case "$ACTION" in
-    status)
-        echo "VM $VM_ID 状态: $STATE";;
-    start)
-        if [ "$STATE" = "running" ]; then log INFO "已在运行,忽略"; else do_action start 启动; fi;;
-    stop)
-        if [ "$STATE" = "stopped" ]; then log INFO "已停止,忽略"; else do_action shutdown 关机; fi;;
-    toggle)
-        if [ "$STATE" = "running" ]; then do_action shutdown 关机
-        elif [ "$STATE" = "stopped" ]; then do_action start 启动
-        else log ERROR "VM $VM_ID 状态异常($STATE),未动作"; fi;;
-esac
-```
-
-赋予执行权限(含 Secret,仅 root 可读):
+把仓库里的脚本复制到宿主 `/usr/local/bin/`(也可以直接在仓库目录运行):
 
 ```bash
-chmod 700 /usr/local/bin/flirc-remote-power.sh
+install -m 700 scripts/flirc-remote-power.sh /usr/local/bin/flirc-remote-power.sh
 ```
 
-### 6.1 手动验证脚本
+### 6.2 写配置文件(仅 root 可读)
+
+```bash
+cat > /etc/flirc-remote-power.conf <<'EOF'
+VM_ID=100
+PVE_HOST=127.0.0.1
+NODE_NAME=""
+TOKEN_ID="flirc@pve!remote"
+SECRET="替换为第 5 步的 Token Secret"
+EOF
+chmod 600 /etc/flirc-remote-power.conf
+```
+
+- `NODE_NAME` 留空时自动取 `hostname -s`;集群环境请填 VM 实际所在节点。
+- 换目标 VM 只改 `VM_ID`;换 Token 只改 `TOKEN_ID`/`SECRET`。
+- 也可用环境变量：`FLIRC_CONFIG`(配置文件路径)、`FLIRC_LOG_FILE`(日志路径)、`PVE_INSECURE=0`(不使用 `--insecure`)。
+- 日志默认 `/var/log/flirc-power.log`;脚本自身不含密钥,但配置文件必须 `600`。
+
+### 6.3 手动验证脚本
 
 ```bash
 /usr/local/bin/flirc-remote-power.sh status
@@ -441,7 +370,7 @@ systemctl restart triggerhappy
 
 ## 10. 安全与维护
 
-1. **Secret 不入版本库**:文档只放占位符;脚本留在宿主,`chmod 700`,仅 root 可读。
+1. **Secret 不入版本库**:文档只放占位符;脚本在仓库中不含密钥,凭据只放宿主 `/etc/flirc-remote-power.conf`(`chmod 600`)。
 2. **Token 最小权限**:路径限定 `/vms/100`,角色只含 `VM.Audit VM.PowerMgmt`;不要用 root@pam Token 图省事。
 3. **权限分离是交集**:用户和 Token 的 ACL 必须同时存在(§5.1);换 VMID/新增 VM 时,两边都要加路径。
 4. **保留 nobody 的加固方案(可选)**:不使用 §4.3 的 root 覆盖,改用 sudo 只放行这一个脚本。
@@ -463,7 +392,7 @@ systemctl restart triggerhappy
    systemctl restart triggerhappy
    ```
 
-5. **`--insecure` 说明**:本机 `127.0.0.1` 直连、自签证书场景可接受;API 对外暴露时改用有效证书并去掉该参数。
+5. **`--insecure` 说明**:脚本默认带 `--insecure`(本机 `127.0.0.1` 直连、自签证书场景可接受);API 对外暴露时改用有效证书,并设置环境变量 `PVE_INSECURE=0` 关闭。
 6. **日志轮转(可选)**:`/etc/logrotate.d/flirc-power`
 
    ```
@@ -476,7 +405,7 @@ systemctl restart triggerhappy
    }
    ```
 
-7. **Token 轮换**:`pveum user token modify flirc@pve remote --regenerate 1` 生成新 Secret,更新脚本中的 `SECRET` 即可(脚本每次调用都会重新读取)。
+7. **Token 轮换**:`pveum user token modify flirc@pve remote --regenerate 1` 生成新 Secret,更新 `/etc/flirc-remote-power.conf` 中的 `SECRET` 即可(脚本每次调用都会重新读取)。
 
 ---
 
