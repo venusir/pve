@@ -46,6 +46,9 @@
 #   ./win10-11-deploy.sh --iso Win10_22H2.iso --ostype win10 --name win10-rdp
 # =============================================================================
 set -euo pipefail
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
 
 # ---- 可调默认值 -------------------------------------------------------------
 VMID_DEFAULT=200
@@ -73,7 +76,6 @@ PART_FILE=""
 WIN_ISO_SRC=""
 WIN_ISO_NAME=""
 WIN_ISO_ACTION=""
-WIN_ISO_URL=""
 WIN_ORIG_BASENAME=""
 VIRTIO_ISO_SRC=""
 VIRTIO_ISO_NAME=""
@@ -91,9 +93,6 @@ usage() {
     awk 'NR > 1 && /^set -euo pipefail$/{exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"
     exit 0
 }
-
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
 
 is_pos_int() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 
@@ -154,7 +153,7 @@ trap 'err_trap "$LINENO" "$BASH_COMMAND" "$?"' ERR
 trap 'rc=$?; cleanup_part; echo "[退出] $(date "+%F %T") $(basename "$0") 结束,状态 $rc"' EXIT
 
 # ---- 宿主预检 ---------------------------------------------------------------
-[[ $EUID -eq 0 ]] || die "请以 root 运行"
+require_root
 command -v qm >/dev/null || die "未找到 qm,确认这是在 PVE 宿主机上运行"
 command -v pvesm >/dev/null || die "未找到 pvesm,确认这是在 PVE 宿主机上运行"
 
@@ -260,7 +259,7 @@ prepare_iso() {
                     b=$(basename -- "$f")
                     case "${b,,}" in
                         virtio-win*) continue ;;
-                        *win*|*windows*|*ltsc*) cands+=("$f") ;;
+                        *win*|*ltsc*) cands+=("$f") ;;
                     esac
                 done < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort)
                 if [[ ${#cands[@]} -eq 0 ]]; then
@@ -415,7 +414,7 @@ validate_resources() {
 
 # ---- 准备 Windows ISO 与 OS 类型 -------------------------------------------
 prepare_iso "Windows" "$WIN_ISO_INPUT" windows ""
-WIN_ISO_SRC="$P_SRC"; WIN_ISO_NAME="$P_NAME"; WIN_ISO_ACTION="$P_ACTION"; WIN_ISO_URL="$P_URL"; WIN_ORIG_BASENAME="$P_ORIG"
+WIN_ISO_SRC="$P_SRC"; WIN_ISO_NAME="$P_NAME"; WIN_ISO_ACTION="$P_ACTION"; WIN_ORIG_BASENAME="$P_ORIG"
 [[ -n "$WIN_ISO_NAME" ]] || die "Windows ISO 解析失败"
 
 detect_os_type "$WIN_ORIG_BASENAME"

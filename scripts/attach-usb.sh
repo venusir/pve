@@ -20,6 +20,10 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
 ORIG_ARGS=("$@")
 
 VMID=""
@@ -37,18 +41,6 @@ BACKUP=""
 usage() {
     awk 'NR > 1 && /^set -euo pipefail$/{exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"
     exit 0
-}
-
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
-info() { echo "[信息] $*"; }
-warn() { echo "[警告] $*" >&2; }
-
-confirm() {
-    [[ $ASSUME_YES -eq 1 ]] && return 0
-    local ans
-    read -r -p "$1 (输入 Y 继续,其他键退出): " ans || die "读取确认输入失败"
-    [[ "$ans" == "Y" || "$ans" == "y" ]]
 }
 
 while [[ $# -gt 0 ]]; do
@@ -75,21 +67,14 @@ trap 'rc=$?; echo "[退出] $(date "+%F %T") 状态 $rc"' EXIT
 [[ -n "$VIDPID" ]] || die "缺少 --vidpid(如 045e:02fe);宿主机先 lsusb 确认设备在"
 [[ "$VIDPID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--vidpid 格式应为 XXXX:XXXX: $VIDPID"
 VIDPID=$(printf '%s' "$VIDPID" | tr 'A-F' 'a-f')
-[[ $EUID -eq 0 ]] || die "请以 root 运行"
+require_root
 [[ -n "$VMID" ]] || die "缺少 --vmid"
-CONF="/etc/pve/qemu-server/$VMID.conf"
-[[ -e "$CONF" ]] || die "VMID $VMID 配置文件不存在"
-VM_NAME=$(sed -n 's/^name: //p' "$CONF" | head -n 1)
-[[ -n "$VM_NAME" ]] || die "无法从 $CONF 读取 VM 名称"
-info "VM: $VMID / $VM_NAME"
-[[ -z "$EXPECT_NAME" || "$EXPECT_NAME" == "$VM_NAME" ]] || die "VM 名称不匹配: 实际 $VM_NAME,期望 $EXPECT_NAME"
+load_vm_context
+check_expected_name
 if [[ $ASSUME_YES -eq 1 && -z "$EXPECT_NAME" ]]; then
     warn "使用 --yes 但未给 --expect-name;当前 VM 是 $VM_NAME / $VMID,请确认没有写错 VMID"
 fi
-STATUS=$(qm status "$VMID" 2>/dev/null | awk '{print $2}' || true)
-if [[ $DRY_RUN -eq 0 && "$STATUS" != "stopped" ]]; then
-    die "VM 当前状态为 ${STATUS:-未知},必须先关机(直通配置要求冷启动)"
-fi
+require_vm_stopped
 
 find_usb_lines() {
     grep -E "^usb[0-9]+:.*host=${VIDPID}(,|$)" "$CONF" 2>/dev/null || true
@@ -97,26 +82,13 @@ find_usb_lines() {
 
 check_other_vms() {
     local other line
-    local -A seen=()
-    for other in /etc/pve/qemu-server/*.conf /etc/pve/nodes/*/qemu-server/*.conf; do
-        [[ ! -e "$other" || "$other" == "$CONF" ]] && continue
-        local other_real
-        other_real=$(readlink -f "$other" 2>/dev/null || echo "$other")
-        [[ -n "${seen[$other_real]:-}" ]] && continue
-        seen[$other_real]=1
+    while IFS= read -r other; do
+        [[ -z "$other" ]] && continue
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
             die "USB $VIDPID 已被其他 VM 使用: $other(先停用并移除其直通行)"
         done < <(grep -E "^usb[0-9]+:.*host=${VIDPID}(,|$)" "$other" 2>/dev/null || true)
-    done
-}
-
-backup_conf() {
-    mkdir -p /root/backup
-    BACKUP="/root/backup/vm-$VMID-usb-$(date +%Y%m%d-%H%M%S)-$$.conf"
-    cp -a "$CONF" "$BACKUP" || die "无法备份 conf"
-    cmp -s "$CONF" "$BACKUP" || die "conf 备份校验失败: $BACKUP"
-    info "conf 已备份:$BACKUP"
+    done < <(other_vm_confs)
 }
 
 # ---- detach -----------------------------------------------------------------
@@ -130,7 +102,7 @@ if [[ "$ACTION" == "detach" ]]; then
     printf '  %s\n' "$MATCHES"
     [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
     confirm "确认移除?" || { echo "已取消。"; exit 2; }
-    backup_conf
+    backup_conf usb
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         key=${line%%:*}
@@ -162,7 +134,7 @@ if [[ -n "$EXISTING" ]]; then
         echo "将更新: $KEY = $NEW_VALUE"
         [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
         confirm "确认把现有条目更新为 usb3=1?" || { echo "已取消。"; exit 2; }
-        backup_conf
+        backup_conf usb
         qm set "$VMID" "-$KEY" "$NEW_VALUE" || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
         log "已更新 $KEY 为 usb3=1"
         exit 0
@@ -183,6 +155,6 @@ SUFFIX=",usb3=0"
 echo "将执行: usb${IDX} = host=${VIDPID}${SUFFIX}"
 [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
 confirm "确认接入?" || { echo "已取消。"; exit 2; }
-backup_conf
+backup_conf usb
 qm set "$VMID" "-usb${IDX}" "host=${VIDPID}${SUFFIX}" || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
 log "已挂载 usb${IDX}(配置改动需完全关机再开机生效)"

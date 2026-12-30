@@ -27,6 +27,12 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=lib/pci.sh
+source "$SCRIPT_DIR/lib/pci.sh"
+
 ORIG_ARGS=("$@")
 
 VMID=""
@@ -46,18 +52,6 @@ BACKUP=""
 usage() {
     awk 'NR > 1 && /^set -euo pipefail$/{exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"
     exit 0
-}
-
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
-info() { echo "[信息] $*"; }
-warn() { echo "[警告] $*" >&2; }
-
-confirm() {
-    [[ $ASSUME_YES -eq 1 ]] && return 0
-    local ans
-    read -r -p "$1 (输入 Y 继续,其他键退出): " ans || die "读取确认输入失败"
-    [[ "$ans" == "Y" || "$ans" == "y" ]]
 }
 
 while [[ $# -gt 0 ]]; do
@@ -86,62 +80,16 @@ trap 'rc=$?; echo "[退出] $(date "+%F %T") 状态 $rc"' EXIT
 [[ -z "$VMID" || "$VMID" =~ ^[1-9][0-9]*$ ]] || die "--vmid 必须是正整数: $VMID"
 [[ -z "$AUDIO_ID" || "$AUDIO_ID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--audio-id 格式应为 XXXX:XXXX: $AUDIO_ID"
 [[ -z "$AUDIO_ID" ]] || AUDIO_ID=$(printf '%s' "$AUDIO_ID" | tr 'A-F' 'a-f')
-[[ $EUID -eq 0 ]] || die "请以 root 运行"
+require_root
 [[ -n "$VMID" ]] || die "缺少 --vmid"
-CONF="/etc/pve/qemu-server/$VMID.conf"
-[[ -e "$CONF" ]] || die "VMID $VMID 配置文件不存在"
-VM_NAME=$(sed -n 's/^name: //p' "$CONF" | head -n 1)
-[[ -n "$VM_NAME" ]] || die "无法从 $CONF 读取 VM 名称"
-info "VM: $VMID / $VM_NAME"
-[[ -z "$EXPECT_NAME" || "$EXPECT_NAME" == "$VM_NAME" ]] || die "VM 名称不匹配: 实际 $VM_NAME,期望 $EXPECT_NAME"
+load_vm_context
+check_expected_name
 if [[ $ASSUME_YES -eq 1 && -z "$EXPECT_NAME" ]]; then
     warn "使用 --yes 但未给 --expect-name;当前 VM 是 $VM_NAME / $VMID,请确认没有写错 VMID"
 fi
-STATUS=$(qm status "$VMID" 2>/dev/null | awk '{print $2}' || true)
-if [[ $DRY_RUN -eq 0 && "$STATUS" != "stopped" ]]; then
-    die "VM 当前状态为 ${STATUS:-未知},必须先关机(直通配置要求冷启动)"
-fi
+require_vm_stopped
 
-# ---- PCI 工具函数 -----------------------------------------------------------
-norm_bdf() {
-    local b
-    b=$(printf '%s' "$1" | tr 'A-F' 'a-f')
-    if [[ "$b" =~ ^[0-9a-f]{2}:[0-9a-f]{2}(\.[0-9a-f])?$ ]]; then
-        printf '0000:%s' "$b"
-    else
-        printf '%s' "$b"
-    fi
-}
-
-is_slot_only() {
-    [[ "$1" =~ ^([0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}$ ]]
-}
-
-slot_of() {
-    local n
-    n=$(norm_bdf "$1")
-    printf '%s' "${n%.*}"
-}
-
-# 判断配置里的地址条目是否命中目标功能:
-# 不带 .function 的整卡条目覆盖该槽位的所有功能。
-addr_matches() {
-    local entry target
-    entry=$(norm_bdf "$1")
-    target=$(norm_bdf "$2")
-    if is_slot_only "$entry"; then
-        [[ "$(slot_of "$target")" == "$entry" ]]
-    else
-        [[ "$entry" == "$target" ]]
-    fi
-}
-
-line_entry_norm() {
-    local v="${1#*: }"
-    v="${v%%,*}"
-    norm_bdf "$v"
-}
-
+# ---- PCI 工具函数(纯函数在 lib/pci.sh,此处为依赖 lspci/conf 的解析) -----------
 is_vfio() {
     lspci -nnk -s "$1" 2>/dev/null | grep -q 'Kernel driver in use: vfio-pci'
 }
@@ -273,13 +221,8 @@ check_other_vms() {
     target_norm=$(norm_bdf "$GPU_ADDR")
     audio_norm=""
     [[ -n "$AUDIO_ADDR" ]] && audio_norm=$(norm_bdf "$AUDIO_ADDR")
-    local -A seen=()
-    for other in /etc/pve/qemu-server/*.conf /etc/pve/nodes/*/qemu-server/*.conf; do
-        [[ ! -e "$other" || "$other" == "$CONF" ]] && continue
-        local other_real
-        other_real=$(readlink -f "$other" 2>/dev/null || echo "$other")
-        [[ -n "${seen[$other_real]:-}" ]] && continue
-        seen[$other_real]=1
+    while IFS= read -r other; do
+        [[ -z "$other" ]] && continue
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
             val=$(line_entry_norm "$line")
@@ -290,41 +233,7 @@ check_other_vms() {
                 die "显卡/音频已被其他 VM 使用: $other(先停用并移除其 hostpci)"
             fi
         done < <(grep -E '^hostpci[0-9]+:' "$other" 2>/dev/null || true)
-    done
-}
-
-preserve_pci_opts() {
-    local value="$1" out="" p
-    IFS=',' read -ra parts <<< "$value"
-    for p in "${parts[@]}"; do
-        case "$p" in
-            pcie=*|x-vga=*) ;;
-            *=*) out+="${out:+,}$p" ;;
-        esac
-    done
-    echo "$out"
-}
-
-append_preserved_opts() {
-    local current="$1" extra="$2" p
-    [[ -z "$extra" ]] && { printf '%s' "$current"; return 0; }
-    IFS=',' read -ra parts <<< "$extra"
-    for p in "${parts[@]}"; do
-        [[ -z "$p" ]] && continue
-        case ",$current," in
-            *",$p,"*) ;;
-            *) current+="${current:+,}$p" ;;
-        esac
-    done
-    printf '%s' "$current"
-}
-
-backup_conf() {
-    mkdir -p /root/backup
-    BACKUP="/root/backup/vm-$VMID-gpu-$(date +%Y%m%d-%H%M%S)-$$.conf"
-    cp -a "$CONF" "$BACKUP" || die "无法备份 conf"
-    cmp -s "$CONF" "$BACKUP" || die "conf 备份校验失败: $BACKUP"
-    info "conf 已备份:$BACKUP"
+    done < <(other_vm_confs)
 }
 
 # ---- attach -----------------------------------------------------------------
@@ -416,7 +325,7 @@ if [[ "$ACTION" == "attach" ]]; then
     fi
     [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
     confirm "确认接入显卡?" || { echo "已取消。"; exit 2; }
-    backup_conf
+    backup_conf gpu
     if [[ $MERGE_ALL -eq 1 ]]; then
         QM_ARGS=(set "$VMID" "-$GPU_KEY" "$GPU_VALUE")
         for key in "${DELETE_KEYS[@]}"; do QM_ARGS+=(-delete "$key"); done
@@ -470,7 +379,7 @@ printf '  %s\n' "$MATCHES"
 echo "  (仅移除引用,不触碰数据;随后 vga std)"
 [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
 confirm "确认移除显卡/音频直通?" || { echo "已取消。"; exit 2; }
-backup_conf
+backup_conf gpu
 while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     key=${line%%:*}

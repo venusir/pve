@@ -35,6 +35,10 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
 ORIG_ARGS=("$@")
 
 VMID=""
@@ -65,10 +69,6 @@ usage() {
     exit 0
 }
 
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
-info() { echo "[信息] $*"; }
-warn() { echo "[警告] $*" >&2; }
 state() { if [[ "$1" -eq 1 ]]; then echo "[跳过]"; else echo "[启用]"; fi; }
 
 while [[ $# -gt 0 ]]; do
@@ -108,21 +108,13 @@ trap 'rc=$?; echo "[退出] $(date "+%F %T") 状态 $rc"' EXIT
 [[ -z "$SCSI_IDX" || "$SCSI_IDX" =~ ^(0|[1-9][0-9]*)$ ]] || die "--scsi-index 必须是非负整数(不允许前导零): $SCSI_IDX"
 [[ -z "$AUDIO_ID" || "$AUDIO_ID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--audio-id 格式应为 XXXX:XXXX: $AUDIO_ID"
 [[ "$VIDPID" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "--vidpid 格式应为 XXXX:XXXX: $VIDPID"
-[[ $EUID -eq 0 ]] || die "请以 root 运行"
-
-CONF="/etc/pve/qemu-server/$VMID.conf"
-[[ -e "$CONF" ]] || die "VMID $VMID 配置文件不存在"
-VM_NAME=$(sed -n 's/^name: //p' "$CONF" | head -n 1)
-[[ -n "$VM_NAME" ]] || die "无法从 $CONF 读取 VM 名称"
-info "VM: $VMID / $VM_NAME"
-[[ -z "$EXPECT_NAME" || "$EXPECT_NAME" == "$VM_NAME" ]] || die "VM 名称不匹配: 实际 $VM_NAME,期望 $EXPECT_NAME"
+require_root
+load_vm_context
+check_expected_name
 if [[ $ASSUME_YES -eq 1 && -z "$EXPECT_NAME" ]]; then
     die "--yes 模式必须同时给 --expect-name;当前 VM 是 $VM_NAME,例如: --expect-name $VM_NAME"
 fi
-STATUS=$(qm status "$VMID" 2>/dev/null | awk '{print $2}' || true)
-if [[ $DRY_RUN -eq 0 && "$STATUS" != "stopped" ]]; then
-    die "VM 当前状态为 ${STATUS:-未知},必须先关机(直通配置要求冷启动)"
-fi
+require_vm_stopped
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 for s in attach-gpu.sh attach-usb.sh attach-disk.sh; do
@@ -261,11 +253,7 @@ if [[ $ASSUME_YES -eq 0 ]]; then
 fi
 
 # ---- 备份并执行 -------------------------------------------------------------
-mkdir -p /root/backup
-BACKUP="/root/backup/vm-$VMID-attach-$(date +%Y%m%d-%H%M%S)-$$.conf"
-cp -a "$CONF" "$BACKUP" || die "无法备份 conf"
-cmp -s "$CONF" "$BACKUP" || die "conf 备份校验失败: $BACKUP"
-log "conf 已备份:$BACKUP"
+backup_conf attach
 
 restore_backup() {
     [[ -n "$BACKUP" && -e "$BACKUP" ]] || { echo "[错误] 没有可用备份" >&2; return 1; }

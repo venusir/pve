@@ -43,6 +43,12 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=lib/store.sh
+source "$SCRIPT_DIR/lib/store.sh"
+
 ORIG_ARGS=("$@")
 
 VMNAME="bazzite"
@@ -77,11 +83,6 @@ usage() {
     awk 'NR > 1 && /^set -euo pipefail$/{exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"
     exit 0
 }
-
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
-info() { echo "[信息] $*"; }
-warn() { echo "[警告] $*" >&2; }
 
 is_positive_int() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 hash_file() { sha256sum "$1" | awk '{print $1}'; }
@@ -154,39 +155,7 @@ if [[ $LIST_ISOS -eq 0 ]]; then
 fi
 
 # ---- 存储解析工具 -----------------------------------------------------------
-resolve_store_path() {
-    local store="$1" p=""
-    if command -v pvesm >/dev/null 2>&1; then
-        if command -v timeout >/dev/null 2>&1; then
-            p=$(timeout 10 pvesm path "$store:iso/__bazzite_probe__.iso" 2>/dev/null || true)
-        else
-            p=$(pvesm path "$store:iso/__bazzite_probe__.iso" 2>/dev/null || true)
-        fi
-        if [[ "$p" == */template/iso/* ]]; then
-            # pvesm path 返回 <store>/template/iso/<probe>;截掉 /template/iso/ 得到存储根
-            echo "${p%%/template/iso/*}"
-            return 0
-        fi
-    fi
-    p=$(awk -v s="$store" '
-        $1 ~ /^[a-z0-9]+:$/ {
-            if (found) exit
-            if ($2 == s) found = 1
-            next
-        }
-        found && $1 == "path" { print $2; exit }
-    ' /etc/pve/storage.cfg 2>/dev/null || true)
-    if [[ -z "$p" && -d "/mnt/pve/$store" ]]; then p="/mnt/pve/$store"; fi
-    if [[ -z "$p" && "$store" == "local" && -d /var/lib/vz ]]; then p="/var/lib/vz"; fi
-    echo "$p"
-}
 
-pvesm_active_rows() {
-    local content="$1" rows
-    rows=$(pvesm status --content "$content" --enabled 1 2>/dev/null || true)
-    [[ -n "$rows" ]] || rows=$(pvesm status --content "$content" 2>/dev/null || true)
-    printf '%s\n' "$rows" | awk 'NR > 1 && $3 == "active" {print $1"\t"$2}'
-}
 
 enumerate_iso_stores() {
     local rows name type path

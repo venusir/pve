@@ -31,6 +31,9 @@
 #   -h, --help        帮助
 # =============================================================================
 set -euo pipefail
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
 
 # ---- 可调默认值 -------------------------------------------------------------
 VMID_DEFAULT=200
@@ -51,12 +54,9 @@ DEBUG=0
 rc=0
 
 usage() {
-    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR > 1 && /^set -euo pipefail$/{exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"
     exit 0
 }
-
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -92,7 +92,7 @@ trap 'err_trap "$LINENO" "$BASH_COMMAND" "$?"' ERR
 trap 'rc=$?; echo "[退出] $(date "+%F %T") $(basename "$0") 结束,状态 $rc"' EXIT
 
 # ---- 预检 -------------------------------------------------------------------
-[[ $EUID -eq 0 ]] || die "请以 root 运行"
+require_root
 command -v qm >/dev/null || die "未找到 qm,确认这是在 PVE 宿主机上运行"
 
 # 自动找空闲 VMID(默认 200 起)

@@ -24,6 +24,10 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
 ORIG_ARGS=("$@")
 
 VMID=""
@@ -41,18 +45,6 @@ BACKUP=""
 usage() {
     awk 'NR > 1 && /^set -euo pipefail$/{exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"
     exit 0
-}
-
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
-info() { echo "[信息] $*"; }
-warn() { echo "[警告] $*" >&2; }
-
-confirm() {
-    [[ $ASSUME_YES -eq 1 ]] && return 0
-    local ans
-    read -r -p "$1 (输入 Y 继续,其他键退出): " ans || die "读取确认输入失败"
-    [[ "$ans" == "Y" || "$ans" == "y" ]]
 }
 
 while [[ $# -gt 0 ]]; do
@@ -79,21 +71,14 @@ trap 'rc=$?; echo "[退出] $(date "+%F %T") 状态 $rc"' EXIT
 [[ -z "$DISK" || "$DISK" == /* ]] || die "--disk 必须是绝对路径: $DISK"
 [[ -z "$SCSI_IDX" || "$SCSI_IDX" =~ ^(0|[1-9][0-9]*)$ ]] || die "--scsi-index 必须是非负整数(不允许前导零): $SCSI_IDX"
 [[ -z "$VMID" || "$VMID" =~ ^[1-9][0-9]*$ ]] || die "--vmid 必须是正整数: $VMID"
-[[ $EUID -eq 0 ]] || die "请以 root 运行"
+require_root
 [[ -n "$VMID" ]] || die "缺少 --vmid"
-CONF="/etc/pve/qemu-server/$VMID.conf"
-[[ -e "$CONF" ]] || die "VMID $VMID 配置文件不存在"
-VM_NAME=$(sed -n 's/^name: //p' "$CONF" | head -n 1)
-[[ -n "$VM_NAME" ]] || die "无法从 $CONF 读取 VM 名称"
-info "VM: $VMID / $VM_NAME"
-[[ -z "$EXPECT_NAME" || "$EXPECT_NAME" == "$VM_NAME" ]] || die "VM 名称不匹配: 实际 $VM_NAME,期望 $EXPECT_NAME"
+load_vm_context
+check_expected_name
 if [[ $ASSUME_YES -eq 1 && -z "$EXPECT_NAME" ]]; then
     warn "使用 --yes 但未给 --expect-name;当前 VM 是 $VM_NAME / $VMID,请确认没有写错 VMID"
 fi
-STATUS=$(qm status "$VMID" 2>/dev/null | awk '{print $2}' || true)
-if [[ $DRY_RUN -eq 0 && "$STATUS" != "stopped" ]]; then
-    die "VM 当前状态为 ${STATUS:-未知},必须先关机(直通配置要求冷启动)"
-fi
+require_vm_stopped
 
 # ---- 守卫函数 ---------------------------------------------------------------
 mountpoints_of() { lsblk -rno MOUNTPOINTS "$1" 2>/dev/null | sed '/^$/d' || true; }
@@ -181,12 +166,8 @@ find_disk_lines() {
 check_other_vms_disk() {
     local other line path target other_real other_parent
     target=$(readlink -f "$DISK" 2>/dev/null || echo "$DISK")
-    local -A seen=()
-    for other in /etc/pve/qemu-server/*.conf /etc/pve/nodes/*/qemu-server/*.conf; do
-        [[ ! -e "$other" || "$other" == "$CONF" ]] && continue
-        other_real=$(readlink -f "$other" 2>/dev/null || echo "$other")
-        [[ -n "${seen[$other_real]:-}" ]] && continue
-        seen[$other_real]=1
+    while IFS= read -r other; do
+        [[ -z "$other" ]] && continue
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
             path=$(echo "$line" | sed -E 's/^[a-z0-9]+[0-9]*: ([^,]+).*/\1/')
@@ -197,7 +178,7 @@ check_other_vms_disk() {
                 die "盘已被其他 VM 使用: $other(先停用并移除其直通行)"
             fi
         done < <(grep -E '^(scsi|sata|ide|virtio)[0-9]+: /dev/' "$other" 2>/dev/null || true)
-    done
+    done < <(other_vm_confs)
 }
 
 resolve_stable_disk() {
@@ -225,14 +206,6 @@ resolve_stable_disk() {
     die "找不到 $DISK 的稳定 /dev/disk/by-id 别名;请改用 by-id,或显式 --allow-unstable-devpath"
 }
 
-backup_conf() {
-    mkdir -p /root/backup
-    BACKUP="/root/backup/vm-$VMID-disk-$(date +%Y%m%d-%H%M%S)-$$.conf"
-    cp -a "$CONF" "$BACKUP" || die "无法备份 conf"
-    cmp -s "$CONF" "$BACKUP" || die "conf 备份校验失败: $BACKUP"
-    info "conf 已备份:$BACKUP"
-}
-
 # ---- detach -----------------------------------------------------------------
 if [[ "$ACTION" == "detach" ]]; then
     if [[ -n "$SCSI_IDX" ]]; then
@@ -250,7 +223,7 @@ if [[ "$ACTION" == "detach" ]]; then
         echo "将移除: $LINE(仅移除引用,不触碰数据)"
         [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
         confirm "确认移除 scsi${SCSI_IDX}?" || { echo "已取消。"; exit 2; }
-        backup_conf
+        backup_conf disk
         qm set "$VMID" -delete "scsi${SCSI_IDX}" || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
         log "已移除 scsi${SCSI_IDX}"
         exit 0
@@ -266,7 +239,7 @@ if [[ "$ACTION" == "detach" ]]; then
     echo "  (仅移除引用,不触碰数据)"
     [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
     confirm "确认移除?" || { echo "已取消。"; exit 2; }
-    backup_conf
+    backup_conf disk
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         key=${line%%:*}
@@ -356,6 +329,6 @@ echo "将执行: scsi${SCSI_IDX} = $DISK(整盘直通,不格式化)"
 [[ "$DISK" == /dev/disk/by-id/* ]] || warn "当前使用非 by-id 路径;建议改用 /dev/disk/by-id/ 避免漂移"
 [[ $DRY_RUN -eq 1 ]] && { info "dry-run 结束。"; exit 0; }
 confirm "确认接入?" || { echo "已取消。"; exit 2; }
-backup_conf
+backup_conf disk
 qm set "$VMID" "-scsi${SCSI_IDX}" "$DISK" || { echo "恢复: cp -a $BACKUP $CONF" >&2; exit 1; }
 log "已挂载 scsi${SCSI_IDX};客户机内初始化(格式化/挂载)见对应客机指南或 init 脚本"

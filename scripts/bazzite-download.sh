@@ -32,6 +32,12 @@ set -euo pipefail
 export LC_ALL=C
 umask 022
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=lib/store.sh
+source "$SCRIPT_DIR/lib/store.sh"
+
 ORIG_ARGS=("$@")
 
 URL="https://download.bazzite.gg/bazzite-deck-stable-live-amd64.iso"
@@ -63,10 +69,6 @@ usage() {
     exit 0
 }
 
-die() { echo "[错误] $*" >&2; exit 1; }
-log() { echo "[步骤] $*"; }
-info() { echo "[信息] $*"; }
-warn() { echo "[警告] $*"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -145,36 +147,6 @@ curl_hint() {
     esac
 }
 
-resolve_store_path() {
-    local store="$1" p=""
-    if command -v pvesm >/dev/null 2>&1; then
-        if command -v timeout >/dev/null 2>&1; then
-            p=$(timeout 10 pvesm path "$store:iso/__bazzite_probe__.iso" 2>/dev/null || true)
-        else
-            p=$(pvesm path "$store:iso/__bazzite_probe__.iso" 2>/dev/null || true)
-        fi
-        if [[ "$p" == */template/iso/* ]]; then
-            # pvesm path 返回 <store>/template/iso/<probe>;截掉 /template/iso/ 得到存储根
-            echo "${p%%/template/iso/*}"
-            return 0
-        fi
-    fi
-    p=$(awk -v s="$store" '
-        $1 ~ /^[a-z0-9]+:$/ {
-            if (found) exit
-            if ($2 == s) found = 1
-            next
-        }
-        found && $1 == "path" { print $2; exit }
-    ' /etc/pve/storage.cfg 2>/dev/null || true)
-    if [[ -z "$p" && -d "/mnt/pve/$store" ]]; then
-        p="/mnt/pve/$store"
-    fi
-    if [[ -z "$p" && "$store" == "local" && -d /var/lib/vz ]]; then
-        p="/var/lib/vz"
-    fi
-    echo "$p"
-}
 
 enumerate_stores() {
     local rows name type status rest path iso_dir
@@ -216,7 +188,6 @@ store_list_text() {
 set_target_store() {
     local idx="$1"
     ISO_STORE="${STORE_NAMES[$idx]}"
-    ISO_PATH="${STORE_PATHS[$idx]}"
     ISO_DIR="${STORE_ISODIRS[$idx]}"
 }
 
